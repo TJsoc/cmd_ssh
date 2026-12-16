@@ -1,162 +1,413 @@
-# myssh.ps1 - SSH Host Manager (PowerShell 5.1 + GBK/ANSI Compatible)
+﻿# myssh.ps1 - SSH 主机管理器 (PowerShell 5.1 兼容,中文 Windows 下可用)
+# 代码托管: https://github.com/TJsoc/cmd_ssh
+#
+# ============================== 存储设计 ==============================
+# 完全遵循 Windows OpenSSH 的习惯,所有内容都收在 %USERPROFILE%\.ssh\ 下:
+#   config        - SSH 记录以标准 "Host" 块的形式保存在这里。本脚本写入的
+#                   块用 "# === myssh:begin/end:<别名> ===" 注释标记包裹,
+#                   手写的条目永远不会被脚本修改或删除。
+#                   文件写入始终保持 UTF-8 无 BOM (OpenSSH 的要求,
+#                   PowerShell 5.1 的 Set-Content -Encoding UTF8 会带 BOM,故不用它)。
+#   known_hosts   - 只读来源:按 'i' 时从中导入历史连接过的主机。
+#   ssh_hosts.txt - 旧版记录文件,首次运行时自动迁移进 config,
+#                   之后改名为 ssh_hosts.txt.migrated 保留(可放心删除)。
+#
+# ============================== 用法 ==============================
+#   .\myssh.ps1                          交互式菜单
+#   .\myssh.ps1 user@host                直接连接并自动保存
+#   .\myssh.ps1 user@host -p 2222        指定端口连接并自动保存(端口一定保留)
+#   .\myssh.ps1 -p 2222 user@host        同上,参数顺序随意
+#
+# ============================== 参数 ==============================
+#   -p / -Port  远程 SSH 端口(对应 ssh 的 -p)
+#   Target      第一个位置参数:user@host 或 host
+#   Rest        其余参数,原样透传给 ssh.exe
+#
+# 注意:-p 必须在这里显式声明。因为脚本使用了 [Parameter()] 特性后会成为
+#       "高级函数",PowerShell 会把未声明的 -p 当作通用参数 -PipelineVariable
+#       的缩写而静默吞掉(不报错),这正是旧版"端口不保存"问题的根源。
 param(
+    [Alias('p')]
+    [string]$Port,
+    [Parameter(Position = 0)]
+    [string]$Target,
     [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$Args
+    [string[]]$Rest
 )
 
 $ErrorActionPreference = "Stop"
-$hostsFile = "$env:USERPROFILE\ssh_hosts.txt"
+$sshConfigFile   = "$env:USERPROFILE\.ssh\config"
+$knownHostsFile  = "$env:USERPROFILE\.ssh\known_hosts"
+$legacyHostsFile = "$env:USERPROFILE\ssh_hosts.txt"
 
-# Locate ssh.exe
-$sshPath = "C:\Windows\System32\OpenSSH\ssh.exe"
-if (-not (Test-Path $sshPath)) {
-    $sshCmd = Get-Command ssh -ErrorAction SilentlyContinue
-    if ($sshCmd) {
-        $sshPath = $sshCmd.Source
-    } else {
-        Write-Host "Error: OpenSSH client not found." -ForegroundColor Red
-        exit 1
-    }
+# 所有对 config 的写入都使用 "UTF-8 无 BOM" 编码对象(OpenSSH 要求)
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# ------------------------------------------------------------------------------
+# 函数:Get-SshPath
+# 用途:定位 ssh.exe。优先使用系统自带路径,其次从 PATH 里找;
+#       都找不到返回 $null。
+# 说明:ssh 只在"真正建立连接"时才需要,因此未安装 OpenSSH 也能进菜单
+#       管理记录(增/删/导入/编辑),连接时会给出安装提示。
+# ------------------------------------------------------------------------------
+function Get-SshPath {
+    $p = "C:\Windows\System32\OpenSSH\ssh.exe"
+    if (Test-Path $p) { return $p }
+    $c = Get-Command ssh -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    return $null
 }
 
-# ==============================
-# Case 1: Called with arguments �� direct connect + auto-save
-# ==============================
-if ($Args.Count -gt 0) {
-    $cmd = ($Args -join " ").Trim()
-    
-    if ([string]::IsNullOrEmpty($cmd)) {
-        Write-Host "Error: Empty command."
-        exit 1
+# ------------------------------------------------------------------------------
+# 函数:Invoke-Ssh
+# 用途:统一的 ssh 调用入口。先确认 ssh.exe 存在(不存在则打印安装方法),
+#       再把参数数组按"逐个独立参数"的方式传给 ssh.exe。
+# 参数:Tokens - 要传给 ssh 的参数数组(如 @('user@host','-p','2222'))
+# ------------------------------------------------------------------------------
+function Invoke-Ssh {
+    param([string[]]$Tokens)
+    $exe = Get-SshPath
+    if (-not $exe) {
+        Write-Host "Error: OpenSSH client not found." -ForegroundColor Red
+        Write-Host "Install it: Settings > Apps > Optional Features > OpenSSH Client" -ForegroundColor Yellow
+        Write-Host "  (admin PowerShell: Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0)" -ForegroundColor Yellow
+        return
     }
+    & $exe @Tokens
+}
 
-    # Validate format
-    if ($cmd -notlike "*@*") {
-        Write-Host "Error: Invalid SSH format (missing '@')." -ForegroundColor Red
-        exit 1
+# ------------------------------------------------------------------------------
+# 函数:Invoke-SshRecord
+# 用途:按"一行记录"(如 "user@host -p 2222")建立连接。
+# 说明:必须先按空白拆成多个 token 再调用 ssh,否则整行会作为一个
+#       参数传给 ssh,被当成主机名导致连接失败(旧版的第二个 bug)。
+# ------------------------------------------------------------------------------
+function Invoke-SshRecord {
+    param([string]$Record)
+    $tokens = @($Record -split '\s+' | Where-Object { $_ -ne "" })
+    if ($tokens.Count -eq 0) {
+        Write-Host "Error: Empty record." -ForegroundColor Red
+        return
     }
+    Invoke-Ssh -Tokens $tokens
+}
 
-    # Read existing hosts (use Default encoding = GBK on Chinese Windows)
-    $existingHosts = @()
-    if (Test-Path $hostsFile) {
-        Get-Content $hostsFile -Encoding Default | ForEach-Object {
-            $trimmed = $_.Trim()
-            if ($trimmed -ne "") {
-                $existingHosts += $trimmed
+# ------------------------------------------------------------------------------
+# 函数:Read-HostsFile
+# 用途:读取旧版记录文件 ssh_hosts.txt(一行一条记录,Default/GBK 编码)。
+# 说明:仅用于首次运行的迁移逻辑,迁移完成后不再使用。
+# ------------------------------------------------------------------------------
+function Read-HostsFile {
+    param([string]$Path)
+    $list = @()
+    if (Test-Path $Path) {
+        foreach ($line in (Get-Content $Path -Encoding Default)) {
+            $trimmed = $line.Trim()
+            if ($trimmed -ne "") { $list += $trimmed }
+        }
+    }
+    return ,$list
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Get-SshConfigHosts
+# 用途:解析 %USERPROFILE%\.ssh\config,把每个 Host 块变成对象:
+#         Alias    - 别名(Host 后第一个不含通配符的名字)
+#         HostName - 主机名(缺省时回退为别名)
+#         User     - 用户名
+#         Port     - 端口(缺省 22)
+#         Marked   - 是否为本脚本写入的标记块(可被 'd' 删除)
+# 说明:通配块(如 "Host *")是全局默认配置,不算连接记录,跳过;
+#       解析时顺便跟踪 myssh:begin/end 标记,给块内的条目打 Marked 标记。
+# ------------------------------------------------------------------------------
+function Get-SshConfigHosts {
+    $list = @()
+    if (-not (Test-Path $sshConfigFile)) { return ,$list }
+
+    $current = $null
+    $marked = $false
+    foreach ($line in (Get-Content $sshConfigFile -Encoding UTF8)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -eq "" -or $trimmed.StartsWith("#")) {
+            if ($trimmed -match '^# === myssh:begin:') { $marked = $true }
+            elseif ($trimmed -match '^# === myssh:end:') { $marked = $false }
+            continue
+        }
+
+        if ($trimmed -match '^(?i:Host)[\s=]+(.+)$') {
+            if ($null -ne $current) { $list += $current }
+            $alias = ($Matches[1] -split '\s+' | Where-Object { $_ -notmatch '[*?]' } | Select-Object -First 1)
+            if ($alias) {
+                $current = [PSCustomObject]@{ Alias = $alias; HostName = ""; User = ""; Port = ""; Marked = $marked }
+            } else {
+                $current = $null
             }
+            continue
+        }
+
+        if ($null -ne $current) {
+            if     ($trimmed -match '^(?i:HostName)[\s=]+(.+)$') { $current.HostName = $Matches[1].Trim() }
+            elseif ($trimmed -match '^(?i:User)[\s=]+(.+)$')     { $current.User     = $Matches[1].Trim() }
+            elseif ($trimmed -match '^(?i:Port)[\s=]+(.+)$')     { $current.Port     = $Matches[1].Trim() }
+        }
+    }
+    if ($null -ne $current) { $list += $current }
+    return ,$list
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Add-ConfigBlock
+# 用途:向 config 追加一个带 myssh 标记的 Host 块(UTF-8 无 BOM)。
+# 说明:若 .ssh 目录不存在会自动创建;若 config 现有内容末尾没有换行,
+#       会先补一个换行再追加,避免和已有行粘连。
+# ------------------------------------------------------------------------------
+function Add-ConfigBlock {
+    param([string]$Alias, [string]$HostName, [string]$User, [string]$Port)
+    $dir = Split-Path $sshConfigFile
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+
+    $nl = "`r`n"
+    $block = "# === myssh:begin:$Alias ===$nl"
+    $block += "Host $Alias$nl"
+    $block += "    HostName $HostName$nl"
+    if ($Port) { $block += "    Port $Port$nl" }
+    if ($User) { $block += "    User $User$nl" }
+    $block += "# === myssh:end:$Alias ===$nl"
+
+    if (Test-Path $sshConfigFile) {
+        $raw = [IO.File]::ReadAllText($sshConfigFile)
+        if ($raw.Length -gt 0 -and -not $raw.EndsWith("`n")) { $block = $nl + $block }
+    }
+    [IO.File]::AppendAllText($sshConfigFile, $block, $utf8NoBom)
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Remove-ConfigBlock
+# 用途:按别名删除 config 中对应的 myssh 标记块。
+# 说明:用正则非贪婪匹配 begin/end 标记之间的整段(含标记行本身);
+#       没有标记的手写条目永远不会被匹配到,重写后手写内容保持原样。
+# ------------------------------------------------------------------------------
+function Remove-ConfigBlock {
+    param([string]$Alias)
+    if (-not (Test-Path $sshConfigFile)) { return }
+    $raw = [IO.File]::ReadAllText($sshConfigFile)
+    $pat = "(?ms)^# === myssh:begin:" + [regex]::Escape($Alias) + " ===\r?\n.*?# === myssh:end:" + [regex]::Escape($Alias) + " ===\r?\n?"
+    $new = $raw -replace $pat, ''
+    [IO.File]::WriteAllText($sshConfigFile, $new, $utf8NoBom)
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Add-SshRecord  (核心写入逻辑)
+# 用途:把一行记录 "user@host -p port" 解析后写入 config(带标记块)。
+# 去重:同一 user@host:port 已存在时不再添加,直接复用现有别名;
+#       开关 -AnyUser 表示只按 host:port 去重(供 'i' 导入使用,
+#       因为 known_hosts 里没有用户名信息)。
+# 别名:自动生成为 "主机名-端口"(-p 22 时省略端口);若与现有别名冲突,
+#       依次尝试加 "-用户名"、"-2"、"-3" ...,保证全局唯一,
+#       且绝不会撞上手写的 Host 别名。
+# 返回:@{ Alias = 别名; Added = $true/$false(是否新写入) }
+# ------------------------------------------------------------------------------
+function Add-SshRecord {
+    param([string]$Record, [switch]$AnyUser)
+    $tokens = @($Record -split '\s+' | Where-Object { $_ -ne "" })
+    if ($tokens.Count -eq 0) { return $null }
+
+    $user = ""
+    $hostName = $tokens[0]
+    if ($hostName -match '^(.+)@(.+)$') {
+        $user = $Matches[1]
+        $hostName = $Matches[2]
+    }
+    $port = ""
+    for ($k = 0; $k -lt ($tokens.Count - 1); $k++) {
+        if ($tokens[$k] -eq '-p') { $port = $tokens[$k + 1]; break }
+    }
+
+    # 已配置过(同 user@host:port)?-> 复用现有别名
+    $all = Get-SshConfigHosts
+    $myPort = $port; if ($myPort -eq "") { $myPort = "22" }
+    foreach ($e in $all) {
+        $eh = $e.HostName; if ($eh -eq "") { $eh = $e.Alias }
+        $ep = $e.Port;     if ($ep -eq "") { $ep = "22" }
+        $userMatch = ($e.User -eq $user) -or $AnyUser
+        if ($eh -eq $hostName -and $ep -eq $myPort -and $userMatch) {
+            return @{ Alias = $e.Alias; Added = $false }
         }
     }
 
-    # Add if not exists (exact match, trimmed)
-    if ($cmd -notin $existingHosts) {
-        Add-Content -Path $hostsFile -Value $cmd -Encoding Default
-        Write-Host "[+] Added new host: $cmd" -ForegroundColor Green
+    # 生成不冲突的别名
+    $taken = @($all | ForEach-Object { $_.Alias })
+    $base = ($hostName -replace '[^A-Za-z0-9._-]', '-')
+    if ($port -ne "" -and $port -ne "22") { $base = "$base-$port" }
+    $alias = $base
+    if ($taken -contains $alias -and $user -ne "") {
+        $cand = "$base-$user"
+        if ($taken -notcontains $cand) { $alias = $cand }
+    }
+    $n = 2
+    while ($taken -contains $alias) { $alias = "$base-$n"; $n++ }
+
+    Add-ConfigBlock -Alias $alias -HostName $hostName -User $user -Port $port
+    return @{ Alias = $alias; Added = $true }
+}
+
+# ==============================
+# 模式一:带参数调用 -> 直接连接 + 自动保存
+# ==============================
+$sshArgs = @()
+if ($Target) { $sshArgs += @($Target -split '\s+' | Where-Object { $_ -ne "" }) }
+if ($Port)   { $sshArgs += @('-p', $Port) }
+if ($Rest)   { $sshArgs += @($Rest) }
+
+if ($sshArgs.Count -gt 0) {
+    $cmd = ($sshArgs -join " ").Trim()
+
+    if ([string]::IsNullOrEmpty($cmd)) {
+        Write-Host "Error: Empty command." -ForegroundColor Red
+        exit 1
     }
 
-    # Execute SSH
-    & $sshPath @Args
+    # 第一个 token 必须是 host 或 user@host
+    if ($sshArgs[0] -notmatch '^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$') {
+        Write-Host "Error: Invalid target '$($sshArgs[0])' (expected user@host)." -ForegroundColor Red
+        exit 1
+    }
+
+    $r = Add-SshRecord $cmd
+    if ($r -and $r.Added) {
+        Write-Host "[+] Added new host: $cmd  (alias: $($r.Alias))" -ForegroundColor Green
+    }
+
+    # 每个 token(含 -p <端口>)都作为独立参数传给 ssh.exe
+    Invoke-Ssh -Tokens $sshArgs
     exit
 }
 
 # ==============================
-# Case 2: Interactive mode
+# 模式二:交互式菜单
 # ==============================
-function Show-Menu {
-    # Debug: Show hosts file path
-    Write-Host "Debug: hostsFile = $hostsFile" -ForegroundColor Yellow
-    
-    # Create file if not exists (use Default encoding)
-    if (-not (Test-Path $hostsFile)) {
-        Set-Content -Path $hostsFile -Value "" -Encoding Default -Force | Out-Null
-        Write-Host "Debug: Created new hosts file" -ForegroundColor Yellow
-    } else {
-        Write-Host "Debug: Hosts file exists" -ForegroundColor Yellow
-    }
 
-    # Load and trim hosts (use UTF8 encoding)
-    $script:hosts = @()
-    Get-Content $hostsFile -Encoding UTF8 | ForEach-Object {
-        $trimmed = $_.Trim()
-        if ($trimmed -ne "") {
-            $script:hosts += $trimmed
-        }
-    }
-    
-    # Debug: Show hosts array content
-    Write-Host "Debug: Hosts count = $($script:hosts.Count)" -ForegroundColor Yellow
-    for ($i = 0; $i -lt $script:hosts.Count; $i++) {
-        Write-Host "Debug: Host $($i+1) = '$($script:hosts[$i])'" -ForegroundColor Yellow
-    }
-    
-    Clear-Host
+# ------------------------------------------------------------------------------
+# 函数:Format-Entry
+# 用途:菜单条目的显示格式化:"别名  ->  user@host -p 端口"
+# ------------------------------------------------------------------------------
+function Format-Entry {
+    param($e)
+    $h = $e.HostName; if ($h -eq "") { $h = $e.Alias }
+    $s = ""
+    if ($e.User) { $s += "$($e.User)@" }
+    $s += $h
+    if ($e.Port) { $s += " -p $($e.Port)" }
+    return "$($e.Alias)  ->  $s"
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Show-Menu
+# 用途:重新解析 config 并渲染菜单。分两个分区、编号连续:
+#         上区 - myssh 管理的记录(标记块,可按 'd' 删除)
+#         下区 - 手写的 config 条目(只能连接,不能通过脚本删除)
+# ------------------------------------------------------------------------------
+function Show-Menu {
+    $script:configHosts = Get-SshConfigHosts
+    $script:marked = @($script:configHosts | Where-Object { $_.Marked })
+    $script:manual = @($script:configHosts | Where-Object { -not $_.Marked })
+
+    try { Clear-Host } catch { }
+
     Write-Host "=== SSH Host Manager ===" -ForegroundColor Cyan
     Write-Host ""
 
-
-    Write-Host "=== SSH Host List ===" -ForegroundColor Cyan
-    Write-Host ""
-
-    if ($script:hosts.Count -eq 0) {
-        Write-Host "No hosts found."
+    Write-Host "--- SSH records (myssh-managed) ---" -ForegroundColor Cyan
+    if ($script:marked.Count -eq 0) {
+        Write-Host "  (no records yet - 'n' to add, 'i' to import known_hosts)"
     } else {
-        for ($i = 0; $i -lt $script:hosts.Count; $i++) {
-            Write-Host "$($i + 1). $($script:hosts[$i])"
+        for ($i = 0; $i -lt $script:marked.Count; $i++) {
+            Write-Host ("  {0}. {1}" -f ($i + 1), (Format-Entry $script:marked[$i]))
         }
     }
 
     Write-Host ""
-    Write-Host "Enter number to connect, 'n' to add, 'd' to delete, 'q' to quit."
+    Write-Host "--- Other ~/.ssh/config entries (hand-written) ---" -ForegroundColor Cyan
+    if ($script:manual.Count -eq 0) {
+        Write-Host "  (none)"
+    } else {
+        $offset = $script:marked.Count
+        for ($i = 0; $i -lt $script:manual.Count; $i++) {
+            Write-Host ("  {0}. {1}" -f ($offset + $i + 1), (Format-Entry $script:manual[$i])) -ForegroundColor DarkCyan
+        }
+    }
+
+    Write-Host ""
+    Write-Host "Enter number to connect, 'n' add, 'd' delete (myssh records only), 'e' edit config, 'i' import known_hosts, 'q' quit."
 }
 
-# Main interactive loop
+# ------------------------------------------------------------------------------
+# 一次性迁移:旧版 %USERPROFILE%\ssh_hosts.txt -> config 标记块
+# 迁移完成后旧文件改名为 ssh_hosts.txt.migrated 保留(可删除)
+# ------------------------------------------------------------------------------
+if (Test-Path $legacyHostsFile) {
+    $legacy = Read-HostsFile $legacyHostsFile
+    if ($legacy.Count -gt 0) {
+        Write-Host "[i] Migrating legacy records into ~/.ssh/config ..." -ForegroundColor Yellow
+        $cnt = 0
+        foreach ($rec in $legacy) {
+            $r = Add-SshRecord $rec
+            if ($r -and $r.Added) { $cnt++ }
+        }
+        Write-Host "[+] Migrated $cnt record(s) from ssh_hosts.txt" -ForegroundColor Green
+    }
+    Rename-Item -Path $legacyHostsFile -NewName "ssh_hosts.txt.migrated" -Force
+    Write-Host "[i] Old file kept as $legacyHostsFile.migrated (safe to delete)" -ForegroundColor Yellow
+    Read-Host "Press Enter to continue..."
+}
+
+# ------------------------------------------------------------------------------
+# 主循环:显示菜单 -> 读取选择 -> 分发
+#   数字 - 连接(上区/下区统一按编号;连接用别名,ssh 自己读 config)
+#   n    - 手动添加一条记录并立即连接
+#   d    - 删除 myssh 记录(只删标记块,手写条目请用 'e' 编辑)
+#   e    - 用记事本编辑 ~/.ssh/config(文件不存在会自动创建)
+#   i    - 从 known_hosts 导入历史主机(端口从 [host]:port 形式恢复;
+#          哈希条目 |1|... 与 @revoked/@cert-authority 标记行跳过)
+#   q    - 退出
+# ------------------------------------------------------------------------------
 do {
     Show-Menu
     $choice = Read-Host "Your choice"
+    $markedCount = $script:marked.Count
 
     switch ($choice) {
-        'q' {
-            exit
-        }
+        'q' { exit }
 
         'n' {
             $new = (Read-Host "Enter new connection (e.g.: user@host -p port)").Trim()
-            if ([string]::IsNullOrEmpty($new)) {
-                continue
-            }
+            if ([string]::IsNullOrEmpty($new)) { continue }
 
-            if ($new -notlike "*@*") {
-                Write-Host "Error: Invalid format (missing '@')." -ForegroundColor Red
+            if ($new -notmatch '^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?(\s|$)') {
+                Write-Host "Error: Invalid format (expected user@host [-p port])." -ForegroundColor Red
                 Read-Host "Press Enter to continue..."
                 continue
             }
 
-            if ($new -notin $script:hosts) {
-                Add-Content -Path $hostsFile -Value $new -Encoding Default
-                Write-Host "[+] Added: $new" -ForegroundColor Green
-                # Reload hosts
-                $script:hosts = @()
-                Get-Content $hostsFile -Encoding Default | ForEach-Object {
-                    $trimmed = $_.Trim()
-                    if ($trimmed -ne "") {
-                        $script:hosts += $trimmed
-                    }
-                }
+            $r = Add-SshRecord $new
+            if ($r -and $r.Added) {
+                Write-Host "[+] Added: $new  (alias: $($r.Alias))" -ForegroundColor Green
             } else {
-                Write-Host "[i] Record already exists." -ForegroundColor Yellow
+                Write-Host "[i] Record already exists (alias: $($r.Alias))." -ForegroundColor Yellow
             }
 
-            & $sshPath $new
+            Invoke-SshRecord $new
             exit
         }
 
         'd' {
-            if ($script:hosts.Count -eq 0) {
-                Write-Host "No hosts to delete."
+            if ($script:marked.Count -eq 0) {
+                Write-Host "No myssh records to delete."
                 Read-Host "Press Enter to continue..."
                 continue
             }
 
-            $delNumStr = Read-Host "Enter the number to delete"
+            $delNumStr = Read-Host "Enter the number to delete (myssh records only)"
             if (-not ($delNumStr -match "^\d+$")) {
                 Write-Host "Error: Please enter a valid number." -ForegroundColor Red
                 Read-Host "Press Enter to continue..."
@@ -164,38 +415,82 @@ do {
             }
 
             $delNum = [int]$delNumStr
-            if ($delNum -le 0 -or $delNum -gt $script:hosts.Count) {
-                Write-Host "Error: Number out of range (1-$($script:hosts.Count))." -ForegroundColor Red
+            if ($delNum -le 0 -or $delNum -gt $script:marked.Count) {
+                Write-Host "Error: Number out of range (1-$($script:marked.Count))." -ForegroundColor Red
+                Write-Host "Hand-written config entries are managed by editing the file ('e')." -ForegroundColor Yellow
                 Read-Host "Press Enter to continue..."
                 continue
             }
 
-            #  Accurate deletion by index
-            $index = $delNum - 1
-            $deletedHost = $script:hosts[$index]
-            $newHosts = @()
-            if ($index -gt 0) { 
-                $newHosts += $script:hosts[0..($index - 1)] 
+            $entry = $script:marked[$delNum - 1]
+            Remove-ConfigBlock -Alias $entry.Alias
+            Write-Host "[-] Deleted record #${delNum}: $($entry.Alias)" -ForegroundColor Magenta
+            Read-Host "Press Enter to continue..."
+        }
+
+        'e' {
+            if (-not (Test-Path $sshConfigFile)) {
+                New-Item -ItemType Directory -Path (Split-Path $sshConfigFile) -Force | Out-Null
+                Set-Content -Path $sshConfigFile -Value "" -Encoding Default
             }
-            if ($index -lt $script:hosts.Count - 1) { 
-                $newHosts += $script:hosts[($index + 1)..($script:hosts.Count - 1)] 
+            Start-Process notepad.exe -ArgumentList $sshConfigFile -Wait
+        }
+
+        'i' {
+            # 导入 known_hosts 中的历史主机:
+            # 行格式形如 "host1,host2 ssh-ed25519 AAAA..." 或 "[host]:2222 ssh-rsa AAAA..."
+            # 逗号分隔的多个主机分别导入;known_hosts 不含用户名,
+            # 需要用户名时按 'e' 编辑对应条目补充 User 行。
+            if (-not (Test-Path $knownHostsFile)) {
+                Write-Host "No known_hosts file found ($knownHostsFile)." -ForegroundColor Yellow
+                Read-Host "Press Enter to continue..."
+                continue
             }
 
-            $newHosts | Set-Content $hostsFile -Encoding Default
-            Write-Host "[-] Deleted record #${delNum}: $deletedHost" -ForegroundColor Magenta
+            $imported = 0
+            foreach ($line in (Get-Content $knownHostsFile -Encoding UTF8)) {
+                $fields = ($line.Trim() -split '\s+')
+                if ($fields.Count -lt 2) { continue }
+                $entryHosts = $fields[0]
+                if ($entryHosts -eq "" -or $entryHosts -like "|1|*" -or $entryHosts.StartsWith("@")) { continue }
+
+                foreach ($h in ($entryHosts -split ',')) {
+                    if ($h -eq "" -or $h -match '[*?]') { continue }
+                    $port = ""
+                    if ($h -match '^\[(.+)\]:(\d+)$') {
+                        $port = $Matches[2]
+                        $h = $Matches[1]
+                    }
+
+                    $rec = $h
+                    if ($port -ne "") { $rec = "$h -p $port" }
+                    $r = Add-SshRecord $rec -AnyUser
+                    if ($r -and $r.Added) { $imported++ }
+                }
+            }
+
+            Write-Host "[+] Imported $imported host(s) from known_hosts." -ForegroundColor Green
+            Write-Host "    (known_hosts has no user names - press 'e' to add User lines if needed)" -ForegroundColor Yellow
             Read-Host "Press Enter to continue..."
         }
 
         default {
-            # Try as number
+            # 按编号连接:先匹配上区(myssh 记录),再匹配下区(手写条目)
             if ($choice -match "^\d+$") {
                 $num = [int]$choice
-                if ($num -ge 1 -and $num -le $script:hosts.Count) {
-                    $target = $script:hosts[$num - 1]
-                    Write-Host "Connecting to: $target" -ForegroundColor Cyan
-                    & $sshPath $target
+                if ($num -ge 1 -and $num -le $markedCount) {
+                    $e = $script:marked[$num - 1]
+                    Write-Host "Connecting to: $(Format-Entry $e)" -ForegroundColor Cyan
+                    Invoke-Ssh -Tokens @($e.Alias)
                     exit
-                } else {
+                }
+                elseif ($num -gt $markedCount -and $num -le ($markedCount + $script:manual.Count)) {
+                    $e = $script:manual[$num - $markedCount - 1]
+                    Write-Host "Connecting to: $(Format-Entry $e)" -ForegroundColor Cyan
+                    Invoke-Ssh -Tokens @($e.Alias)
+                    exit
+                }
+                else {
                     Write-Host "Error: Number out of range." -ForegroundColor Red
                     Read-Host "Press Enter to continue..."
                 }
@@ -205,5 +500,4 @@ do {
             }
         }
     }
-
 } while ($true)
