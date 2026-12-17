@@ -19,12 +19,15 @@
 #   .\myssh.ps1 -p 2222 user@host        同上,参数顺序随意
 #   .\myssh.ps1 user@host -a aliyun      指定别名保存(别名只用于记录,不传给 ssh)
 #   .\myssh.ps1 -t                       打印 SCP 文件传输速查 + 当前主机列表
+#   .\myssh.ps1 -h                       打印帮助(用法/菜单按键/存储说明)
 #
 # ============================== 参数 ==============================
 #   -p / -Port   远程 SSH 端口(对应 ssh 的 -p)
 #   -a / -Alias  保存记录时使用的别名(可选;缺省自动生成 "主机名-端口")
 #   -t / -Tips   打印 SCP 文件传输速查和当前主机列表,然后退出(不连接)
-#   Target       第一个位置参数:user@host 或 host
+#   -h / -Help   打印帮助信息,然后退出(不连接)
+#   Target       第一个位置参数:user@host 或 host(必须以字母/数字开头,
+#                以 "-h" 之类选项被误存为主机记录)
 #   Rest         其余参数,原样透传给 ssh.exe
 #
 # 注意:-p 必须在这里显式声明。因为脚本使用了 [Parameter()] 特性后会成为
@@ -37,6 +40,8 @@ param(
     [string]$Alias,
     [Alias('t')]
     [switch]$Tips,
+    [Alias('h')]
+    [switch]$Help,
     [Parameter(Position = 0)]
     [string]$Target,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -426,6 +431,41 @@ function Write-HostTable {
 }
 
 # ==============================
+# 开关:-h -> 打印帮助信息,然后退出
+# ==============================
+if ($Help) {
+    Write-Host ""
+    Write-Host "  ╔══════════════════════════════════════╗" -ForegroundColor Cyan
+    Write-Host "  ║         myssh - Usage & Help         ║" -ForegroundColor Cyan
+    Write-Host "  ╚══════════════════════════════════════╝" -ForegroundColor Cyan
+    Write-Host ""
+
+    Write-Host "  用法:" -ForegroundColor Cyan
+    Write-Host "    myssh                          交互式菜单" -ForegroundColor Gray
+    Write-Host "    myssh user@host                直接连接并自动保存" -ForegroundColor Gray
+    Write-Host "    myssh user@host -p 2222        指定端口连接(端口一定保留)" -ForegroundColor Gray
+    Write-Host "    myssh user@host -a aliyun      指定别名保存(别名不传给 ssh)" -ForegroundColor Gray
+    Write-Host "    myssh -t                       SCP 文件传输速查 + 当前主机列表" -ForegroundColor Gray
+    Write-Host "    myssh -h                       本帮助" -ForegroundColor Gray
+    Write-Host ""
+
+    Write-Host "  菜单按键:" -ForegroundColor Cyan
+    Write-Host "    数字 连接  |  n 添加  |  r 重命名  |  d 删除(myssh 记录)" -ForegroundColor Gray
+    Write-Host "    e 编辑 config  |  i 导入 known_hosts  |  q 退出" -ForegroundColor Gray
+    Write-Host ""
+
+    Write-Host "  存储(遵循 Windows OpenSSH 习惯,都在 ~/.ssh\ 下):" -ForegroundColor Cyan
+    Write-Host "    记录   = config(标准 Host 块,脚本写入的带标记)" -ForegroundColor Gray
+    Write-Host "    导入源 = known_hosts(只读)" -ForegroundColor Gray
+    Write-Host ""
+
+    Write-Host "  提示:主机记录必须是 user@host 或 host,以字母/数字开头;" -ForegroundColor DarkGray
+    Write-Host "        其余 ssh 选项(如 -4、-v)请放在 user@host 之后。" -ForegroundColor DarkGray
+    Write-Host ""
+    exit 0
+}
+
+# ==============================
 # 开关:-t -> 打印 SCP 文件传输速查 + 当前主机列表,然后退出
 # ==============================
 if ($Tips) {
@@ -490,8 +530,8 @@ if ($sshArgs.Count -gt 0) {
         exit 1
     }
 
-    # 第一个 token 必须是 host 或 user@host
-    if ($sshArgs[0] -notmatch '^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$') {
+    # 第一个 token 必须是 host 或 user@host(以字母/数字开头,防止把 -h 之类选项误存为记录)
+    if ($sshArgs[0] -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?$') {
         Write-Host "Error: Invalid target '$($sshArgs[0])' (expected user@host)." -ForegroundColor Red
         exit 1
     }
@@ -629,7 +669,7 @@ do {
             $new = (Read-Host "Enter new connection (e.g.: user@host -p port)").Trim()
             if ([string]::IsNullOrEmpty($new)) { continue }
 
-            if ($new -notmatch '^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?(\s|$)') {
+            if ($new -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?(\s|$)') {
                 Write-Host "Error: Invalid format (expected user@host [-p port])." -ForegroundColor Red
                 Read-Host "Press Enter to continue..."
                 continue
