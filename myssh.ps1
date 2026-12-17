@@ -18,10 +18,12 @@
 #   .\myssh.ps1 user@host -p 2222        指定端口连接并自动保存(端口一定保留)
 #   .\myssh.ps1 -p 2222 user@host        同上,参数顺序随意
 #   .\myssh.ps1 user@host -a aliyun      指定别名保存(别名只用于记录,不传给 ssh)
+#   .\myssh.ps1 -t                       打印 SCP 文件传输速查 + 当前主机列表
 #
 # ============================== 参数 ==============================
 #   -p / -Port   远程 SSH 端口(对应 ssh 的 -p)
 #   -a / -Alias  保存记录时使用的别名(可选;缺省自动生成 "主机名-端口")
+#   -t / -Tips   打印 SCP 文件传输速查和当前主机列表,然后退出(不连接)
 #   Target       第一个位置参数:user@host 或 host
 #   Rest         其余参数,原样透传给 ssh.exe
 #
@@ -33,6 +35,8 @@ param(
     [string]$Port,
     [Alias('a')]
     [string]$Alias,
+    [Alias('t')]
+    [switch]$Tips,
     [Parameter(Position = 0)]
     [string]$Target,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -383,6 +387,93 @@ function Add-SshRecord {
     return @{ Alias = $alias; Added = $true }
 }
 
+# ------------------------------------------------------------------------------
+# 函数:Format-Entry
+# 用途:一条记录的"目标"显示串:"user@host"
+#       (别名由调用方按列宽对齐后拼接;端口由调用方单独配色显示)。
+# ------------------------------------------------------------------------------
+function Format-Entry {
+    param($e)
+    $h = $e.HostName; if ($h -eq "") { $h = $e.Alias }
+    $s = ""
+    if ($e.User) { $s += "$($e.User)@" }
+    $s += $h
+    return $s
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Write-HostTable
+# 用途:按统一配色输出主机表格行(菜单与 -t 速查共用):
+#       编号(Yellow) + 别名(White) + 目标(Gray) + 端口(DarkYellow);
+#       -Subdued 时整体弱化为 DarkCyan/DarkGray(手写条目区)。
+# 依赖:$script:aliasWidth 需由调用方预先计算。
+# ------------------------------------------------------------------------------
+function Write-HostTable {
+    param($Rows, [int]$StartIndex, [switch]$Subdued)
+    $numColor = "Yellow"; $aliasColor = "White"; $targetColor = "Gray"; $portColor = "DarkYellow"
+    if ($Subdued) { $numColor = "DarkCyan"; $aliasColor = "DarkCyan"; $targetColor = "DarkGray"; $portColor = "DarkCyan" }
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $e = $Rows[$i]
+        Write-Host ("  {0,3}  " -f ($StartIndex + $i)) -ForegroundColor $numColor -NoNewline
+        Write-Host $e.Alias.PadRight($script:aliasWidth) -ForegroundColor $aliasColor -NoNewline
+        Write-Host (Format-Entry $e) -ForegroundColor $targetColor -NoNewline
+        if ($e.Port) {
+            Write-Host "  -p $($e.Port)" -ForegroundColor $portColor
+        } else {
+            Write-Host ""
+        }
+    }
+}
+
+# ==============================
+# 开关:-t -> 打印 SCP 文件传输速查 + 当前主机列表,然后退出
+# ==============================
+if ($Tips) {
+    $all = Get-SshConfigHosts
+    $tipMarked = @($all | Where-Object { $_.Marked })
+    $tipManual = @($all | Where-Object { -not $_.Marked })
+
+    # 示例命令里代入第一个别名(没有记录时用占位符)
+    $first = $null
+    if ($tipMarked.Count -gt 0) { $first = $tipMarked[0].Alias }
+    elseif ($tipManual.Count -gt 0) { $first = $tipManual[0].Alias }
+    if (-not $first) { $first = "<别名>" }
+
+    # 别名列宽(与菜单同规则:最长别名 + 2)
+    $script:aliasWidth = 5
+    foreach ($e in $all) {
+        if ($e.Alias.Length -gt $script:aliasWidth) { $script:aliasWidth = $e.Alias.Length }
+    }
+    $script:aliasWidth += 2
+
+    Write-Host ""
+    Write-Host "  ╔══════════════════════════════════════╗" -ForegroundColor Cyan
+    Write-Host "  ║        SCP File Transfer Tips        ║" -ForegroundColor Cyan
+    Write-Host "  ╚══════════════════════════════════════╝" -ForegroundColor Cyan
+    Write-Host ""
+
+    Write-Host ("  {0,-56}" -f "scp report.pdf ${first}:/tmp/") -ForegroundColor Gray -NoNewline
+    Write-Host "# 上传(端口自动生效,不用 -P)" -ForegroundColor DarkGray
+    Write-Host ("  {0,-56}" -f "scp ${first}:/var/log/app.log .") -ForegroundColor Gray -NoNewline
+    Write-Host "# 下载到当前目录" -ForegroundColor DarkGray
+    Write-Host ("  {0,-56}" -f "scp -r mydir ${first}:/opt/") -ForegroundColor Gray -NoNewline
+    Write-Host "# 整个目录" -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "  提示:把 $first 换成下面任意别名;远程路径是 Linux 风格(/tmp/、~/);路径带空格要加引号" -ForegroundColor DarkGray
+    Write-Host ""
+
+    Write-Host "  当前已保存的主机:" -ForegroundColor Cyan
+    if (($tipMarked.Count + $tipManual.Count) -eq 0) {
+        Write-Host "    (还没有记录 - 先运行 .\myssh.ps1 用 'n' 添加或 'i' 导入)" -ForegroundColor DarkGray
+    } else {
+        Write-Host ("    #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
+        Write-HostTable -Rows $tipMarked -StartIndex 1
+        Write-HostTable -Rows $tipManual -StartIndex ($tipMarked.Count + 1) -Subdued
+    }
+    Write-Host ""
+    exit 0
+}
+
 # ==============================
 # 模式一:带参数调用 -> 直接连接 + 自动保存
 # ==============================
@@ -419,20 +510,6 @@ if ($sshArgs.Count -gt 0) {
 # ==============================
 # 模式二:交互式菜单
 # ==============================
-
-# ------------------------------------------------------------------------------
-# 函数:Format-Entry
-# 用途:菜单/提示里一条记录的"目标"显示串:"user@host"
-#       (别名由调用方按列宽对齐后拼接;端口由调用方单独配色显示)。
-# ------------------------------------------------------------------------------
-function Format-Entry {
-    param($e)
-    $h = $e.HostName; if ($h -eq "") { $h = $e.Alias }
-    $s = ""
-    if ($e.User) { $s += "$($e.User)@" }
-    $s += $h
-    return $s
-}
 
 # ------------------------------------------------------------------------------
 # 函数:Write-SectionHeader
@@ -481,17 +558,7 @@ function Show-Menu {
         Write-Host "    (no records yet - 'n' to add, 'i' to import known_hosts)" -ForegroundColor DarkGray
     } else {
         Write-Host ("    #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
-        for ($i = 0; $i -lt $script:marked.Count; $i++) {
-            $e = $script:marked[$i]
-            Write-Host ("  {0,3}  " -f ($i + 1)) -ForegroundColor Yellow -NoNewline
-            Write-Host $e.Alias.PadRight($script:aliasWidth) -ForegroundColor White -NoNewline
-            Write-Host (Format-Entry $e) -ForegroundColor Gray -NoNewline
-            if ($e.Port) {
-                Write-Host "  -p $($e.Port)" -ForegroundColor DarkYellow
-            } else {
-                Write-Host ""
-            }
-        }
+        Write-HostTable -Rows $script:marked -StartIndex 1
     }
 
     Write-Host ""
@@ -500,18 +567,7 @@ function Show-Menu {
         Write-Host "    (none)" -ForegroundColor DarkGray
     } else {
         Write-Host ("    #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
-        $offset = $script:marked.Count
-        for ($i = 0; $i -lt $script:manual.Count; $i++) {
-            $e = $script:manual[$i]
-            Write-Host ("  {0,3}  " -f ($offset + $i + 1)) -ForegroundColor DarkCyan -NoNewline
-            Write-Host $e.Alias.PadRight($script:aliasWidth) -ForegroundColor DarkCyan -NoNewline
-            Write-Host (Format-Entry $e) -ForegroundColor DarkGray -NoNewline
-            if ($e.Port) {
-                Write-Host "  -p $($e.Port)" -ForegroundColor DarkCyan
-            } else {
-                Write-Host ""
-            }
-        }
+        Write-HostTable -Rows $script:manual -StartIndex ($script:marked.Count + 1) -Subdued
     }
 
     Write-Host ""

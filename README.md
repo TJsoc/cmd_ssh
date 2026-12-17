@@ -52,6 +52,16 @@ ssh 47.113.205.70-2222           # 记录别名就是标准 ssh 别名
 git ssh / scp / VS Code Remote   # 同样读取这些配置
 ```
 
+### 文件传输(scp)
+
+记录别名对 `scp` 同样生效,端口自动带上;`.\myssh.ps1 -t` 可随时打印速查和当前可用别名:
+
+```bash
+scp report.pdf aliyun:/tmp/      # 上传
+scp aliyun:/var/log/app.log .    # 下载到当前目录
+scp -r mydir aliyun:/opt/        # 整个目录
+```
+
 ## 环境要求
 
 - Windows 10/11 + PowerShell 5.1(系统自带,中文 GBK 环境正常)
