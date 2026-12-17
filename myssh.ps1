@@ -227,6 +227,100 @@ function Rename-ConfigBlock {
 }
 
 # ------------------------------------------------------------------------------
+# 函数:Get-ConfigMarkerIssues
+# 用途:校验 config 里 myssh 标记块的一致性,返回问题描述列表(空 = 一致)。
+# 检查:begin/end 标记必须成对出现且别名相同;标记别名必须与块内
+#       Host 行的别名一致(否则 'd' 删除、'r' 重命名会找不到块)。
+# 场景:用户按 'e' 在记事本里手改了标记块内容后,由 'e' 分支自动调用。
+# ------------------------------------------------------------------------------
+function Get-ConfigMarkerIssues {
+    $issues = @()
+    if (-not (Test-Path $sshConfigFile)) { return ,$issues }
+
+    $marker = $null
+    $hostAlias = $null
+    foreach ($line in (Get-Content $sshConfigFile -Encoding UTF8)) {
+        $t = $line.Trim()
+        if ($t -match '^# === myssh:begin:(.+?) ===$') {
+            if ($null -ne $marker) { $issues += "unclosed marker block '$marker' (missing end marker)" }
+            $marker = $Matches[1]
+            $hostAlias = $null
+            continue
+        }
+        if ($t -match '^# === myssh:end:(.+?) ===$') {
+            $endAlias = $Matches[1]
+            if ($null -eq $marker) {
+                $issues += "end marker '$endAlias' without a begin marker"
+            } else {
+                if ($marker -ne $endAlias) { $issues += "begin marker '$marker' does not match end marker '$endAlias'" }
+                if ($null -eq $hostAlias) { $issues += "marked block '$marker' contains no usable Host line" }
+                elseif ($hostAlias -ne $marker) { $issues += "alias mismatch: markers say '$marker' but Host line says '$hostAlias'" }
+            }
+            $marker = $null
+            $hostAlias = $null
+            continue
+        }
+        if ($null -ne $marker -and $null -eq $hostAlias -and $t -match '^(?i:Host)[\s=]+(.+)$') {
+            $hostAlias = ($Matches[1] -split '\s+' | Where-Object { $_ -notmatch '[*?]' } | Select-Object -First 1)
+        }
+    }
+    if ($null -ne $marker) { $issues += "unclosed marker block '$marker' (missing end marker)" }
+    return ,$issues
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Repair-ConfigMarkers
+# 用途:自动修复"标记别名与块内 Host 别名不一致"的标记块——
+#       以 Host 行的别名为准(那是用户手改的结果),同步改写首尾标记行。
+# 返回:修复的块数(0 = 没有可自动修复的,如缺少标记行、缺少 Host 行)。
+# ------------------------------------------------------------------------------
+function Repair-ConfigMarkers {
+    if (-not (Test-Path $sshConfigFile)) { return 0 }
+    $raw = [IO.File]::ReadAllText($sshConfigFile)
+    $pattern = "(?ms)^# === myssh:begin:(?<begin>.+?) ===\r?\n.*?^# === myssh:end:(?<end>.+?) ===(?:\r?\n|$)"
+
+    $fixed = 0
+    $sb = New-Object System.Text.StringBuilder
+    $pos = 0
+    foreach ($m in [regex]::Matches($raw, $pattern)) {
+        [void]$sb.Append($raw.Substring($pos, $m.Index - $pos))
+        $block = $m.Value
+        $markAlias = $m.Groups['begin'].Value
+        $endAlias = $m.Groups['end'].Value
+
+        # 匹配段里又出现了新的 begin 标记,说明中间夹着未闭合的块,
+        # 自动修复可能跨块误改 —— 跳过,留给手工处理。
+        if (([regex]::Matches($block, 'myssh:begin:')).Count -gt 1) {
+            [void]$sb.Append($block)
+            $pos = $m.Index + $m.Length
+            continue
+        }
+
+        # 块内第一行有效 Host 的别名(与 Get-SshConfigHosts 同规则:第一个非通配 token)
+        $hostAlias = $null
+        foreach ($bl in ($block -split "\r?\n")) {
+            $t = $bl.Trim()
+            if ($t -match '^(?i:Host)[\s=]+(.+)$') {
+                $hostAlias = ($Matches[1] -split '\s+' | Where-Object { $_ -notmatch '[*?]' } | Select-Object -First 1)
+                break
+            }
+        }
+
+        if ($hostAlias -and $hostAlias -ne $markAlias) {
+            $block = $block -replace ('myssh:begin:' + [regex]::Escape($markAlias)), ('myssh:begin:' + $hostAlias)
+            $block = $block -replace ('myssh:end:' + [regex]::Escape($endAlias)), ('myssh:end:' + $hostAlias)
+            $fixed++
+        }
+        [void]$sb.Append($block)
+        $pos = $m.Index + $m.Length
+    }
+    [void]$sb.Append($raw.Substring($pos))
+
+    if ($fixed -gt 0) { [IO.File]::WriteAllText($sshConfigFile, $sb.ToString(), $utf8NoBom) }
+    return $fixed
+}
+
+# ------------------------------------------------------------------------------
 # 函数:Add-SshRecord  (核心写入逻辑)
 # 用途:把一行记录 "user@host -p port" 解析后写入 config(带标记块)。
 # 去重:同一 user@host:port 已存在时不再添加,直接复用现有别名;
@@ -419,7 +513,8 @@ if (Test-Path $legacyHostsFile) {
 #   n    - 手动添加一条记录(可指定别名)并立即连接
 #   r    - 重命名 myssh 记录的别名(同步改写 Host 行与标记行)
 #   d    - 删除 myssh 记录(只删标记块,手写条目请用 'e' 编辑)
-#   e    - 用记事本编辑 ~/.ssh/config(文件不存在会自动创建)
+#   e    - 用记事本编辑 ~/.ssh/config(文件不存在会自动创建;
+#          关闭后自动校验标记块一致性,不一致时提示一键修复)
 #   i    - 从 known_hosts 导入历史主机(端口从 [host]:port 形式恢复;
 #          哈希条目 |1|... 与 @revoked/@cert-authority 标记行跳过)
 #   q    - 退出
@@ -542,6 +637,25 @@ do {
                 Set-Content -Path $sshConfigFile -Value "" -Encoding Default
             }
             Start-Process notepad.exe -ArgumentList $sshConfigFile -Wait
+
+            # 记事本关闭后:校验 myssh 标记块一致性。
+            # 手改标记块里的 Host 行而没同步标记行时,'d'/'r' 会失效,
+            # 这里检测出来并提供一键修复(以 Host 行的别名为准,反向同步标记行)。
+            $issues = Get-ConfigMarkerIssues
+            if ($issues.Count -gt 0) {
+                Write-Host "[!] Config consistency problems found after editing:" -ForegroundColor Yellow
+                foreach ($iss in $issues) { Write-Host "    - $iss" -ForegroundColor Yellow }
+                $ans = (Read-Host "Sync marker lines to the Host aliases now? (y/n)").Trim()
+                if ($ans -eq 'y' -or $ans -eq 'Y') {
+                    $fixed = Repair-ConfigMarkers
+                    if ($fixed -gt 0) {
+                        Write-Host "[~] Repaired $fixed marker block(s); 'd'/'r' are back in sync." -ForegroundColor Green
+                    } else {
+                        Write-Host "[i] Nothing auto-repairable; fix those marker lines manually." -ForegroundColor Yellow
+                    }
+                }
+                Read-Host "Press Enter to continue..."
+            }
         }
 
         'i' {
