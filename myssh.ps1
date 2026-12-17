@@ -20,15 +20,17 @@
 #   .\myssh.ps1 user@host -a aliyun      指定别名保存(别名只用于记录,不传给 ssh)
 #   .\myssh.ps1 -t                       打印 SCP 文件传输速查 + 当前主机列表
 #   .\myssh.ps1 -h                       打印帮助(用法/菜单按键/存储说明)
+#   .\myssh.ps1 -c                       把脚本目录加入用户 PATH(免输完整路径)
 #
 # ============================== 参数 ==============================
-#   -p / -Port   远程 SSH 端口(对应 ssh 的 -p)
-#   -a / -Alias  保存记录时使用的别名(可选;缺省自动生成 "主机名-端口")
-#   -t / -Tips   打印 SCP 文件传输速查和当前主机列表,然后退出(不连接)
-#   -h / -Help   打印帮助信息,然后退出(不连接)
-#   Target       第一个位置参数:user@host 或 host(必须以字母/数字开头,
-#                以 "-h" 之类选项被误存为主机记录)
-#   Rest         其余参数,原样透传给 ssh.exe
+#   -p / -Port      远程 SSH 端口(对应 ssh 的 -p)
+#   -a / -Alias     保存记录时使用的别名(可选;缺省自动生成 "主机名-端口")
+#   -t / -Tips      打印 SCP 文件传输速查和当前主机列表,然后退出(不连接)
+#   -h / -Help      打印帮助信息,然后退出(不连接)
+#   -c / -SetupPath 把脚本目录加入用户级 PATH,然后退出(幂等,已配置则只提示)
+#   Target          第一个位置参数:user@host 或 host(必须以字母/数字开头,
+#                   以 "-h" 之类选项被误存为主机记录)
+#   Rest            其余参数,原样透传给 ssh.exe
 #
 # 注意:-p 必须在这里显式声明。因为脚本使用了 [Parameter()] 特性后会成为
 #       "高级函数",PowerShell 会把未声明的 -p 当作通用参数 -PipelineVariable
@@ -42,6 +44,8 @@ param(
     [switch]$Tips,
     [Alias('h')]
     [switch]$Help,
+    [Alias('c')]
+    [switch]$SetupPath,
     [Parameter(Position = 0)]
     [string]$Target,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -430,6 +434,74 @@ function Write-HostTable {
     }
 }
 
+# ------------------------------------------------------------------------------
+# 函数:Setup-MysshPath
+# 用途:把脚本所在目录追加到用户级 PATH(注册表 HKCU\Environment\Path),
+#       让用户在任意位置直接输入 myssh 调用。幂等:已在 PATH 中则只提示。
+# 实现:- 以 ExpandString 类型写回,保住已有 %VAR% 引用不被写死;
+#       - 写入后广播 WM_SETTINGCHANGE,让资源管理器新开的进程立即可见;
+#       - 同步更新当前进程 $env:Path;
+#       - 只动用户级,不需要管理员权限。
+# ------------------------------------------------------------------------------
+function Setup-MysshPath {
+    $dir = $PSScriptRoot
+    if (-not $dir) { $dir = (Get-Location).Path }
+    $dirNorm = $dir.TrimEnd('\').ToLower()
+
+    # 已在当前进程 PATH 中 -> 视为已配置
+    $sessParts = @($env:Path -split ';' | Where-Object { $_ -ne '' })
+    foreach ($p in $sessParts) {
+        if ($p.TrimEnd('\').ToLower() -eq $dirNorm) {
+            Write-Host "[i] Already configured: $dir is in PATH." -ForegroundColor Yellow
+            return
+        }
+    }
+
+    # 读用户级注册表 PATH(不展开变量,保留原样)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    $cur = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $parts = @()
+    if ($cur) { $parts = @($cur -split ';' | Where-Object { $_ -ne '' }) }
+    foreach ($p in $parts) {
+        if ($p.TrimEnd('\').ToLower() -eq $dirNorm) {
+            # 注册表里已有但当前进程未继承(比如刚写入还没开新终端)
+            $key.Close()
+            $env:Path = "$env:Path;$dir"
+            Write-Host "[i] Already in user PATH: $dir (open a NEW terminal to use)." -ForegroundColor Yellow
+            return
+        }
+    }
+
+    # 追加并写回(ExpandString)
+    $new = ($parts + $dir) -join ';'
+    $key.SetValue('Path', $new, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    $key.Close()
+
+    # 广播环境变量变更(WM_SETTINGCHANGE),新开的终端立即生效
+    Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @'
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@ -ErrorAction SilentlyContinue
+    $res = [UIntPtr]::Zero
+    [void][Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res)
+
+    # 当前进程立即生效
+    $env:Path = "$env:Path;$dir"
+
+    Write-Host "[+] Added to user PATH: $dir" -ForegroundColor Green
+    Write-Host "    Open a NEW terminal, then 'myssh' works from anywhere." -ForegroundColor Gray
+    Write-Host "    Undo: Settings > System > About > Advanced system settings >" -ForegroundColor DarkGray
+    Write-Host "          Environment Variables > user 'Path' -> remove this directory." -ForegroundColor DarkGray
+}
+
+# ==============================
+# 开关:-c -> 把脚本目录加入用户 PATH,然后退出
+# ==============================
+if ($SetupPath) {
+    Setup-MysshPath
+    exit 0
+}
+
 # ==============================
 # 开关:-h -> 打印帮助信息,然后退出
 # ==============================
@@ -446,12 +518,13 @@ if ($Help) {
     Write-Host "    myssh user@host -p 2222        指定端口连接(端口一定保留)" -ForegroundColor Gray
     Write-Host "    myssh user@host -a aliyun      指定别名保存(别名不传给 ssh)" -ForegroundColor Gray
     Write-Host "    myssh -t                       SCP 文件传输速查 + 当前主机列表" -ForegroundColor Gray
+    Write-Host "    myssh -c                       把脚本目录加入用户 PATH(免完整路径)" -ForegroundColor Gray
     Write-Host "    myssh -h                       本帮助" -ForegroundColor Gray
     Write-Host ""
 
     Write-Host "  菜单按键:" -ForegroundColor Cyan
     Write-Host "    数字 连接  |  n 添加  |  r 重命名  |  d 删除(myssh 记录)" -ForegroundColor Gray
-    Write-Host "    e 编辑 config  |  i 导入 known_hosts  |  q 退出" -ForegroundColor Gray
+    Write-Host "    c 加入 PATH  |  e 编辑 config  |  i 导入 known_hosts  |  q 退出" -ForegroundColor Gray
     Write-Host ""
 
     Write-Host "  存储(遵循 Windows OpenSSH 习惯,都在 ~/.ssh\ 下):" -ForegroundColor Cyan
@@ -614,13 +687,24 @@ function Show-Menu {
     $total = $script:marked.Count + $script:manual.Count
     $keys = @()
     if ($total -gt 0) { $keys += @("[1-$total]", "connect") }
-    $keys += @("[n]", "add"), @("[r]", "rename"), @("[d]", "delete"), @("[e]", "edit"), @("[i]", "import"), @("[q]", "quit")
+    $keys += @("[n]", "add"), @("[r]", "rename"), @("[d]", "delete"), @("[c]", "PATH"), @("[e]", "edit"), @("[i]", "import"), @("[q]", "quit")
     Write-Host "  " -NoNewline
     for ($k = 0; $k -lt $keys.Count; $k += 2) {
         Write-Host $keys[$k] -ForegroundColor Yellow -NoNewline
         Write-Host " $($keys[$k + 1])   " -ForegroundColor DarkGray -NoNewline
     }
     Write-Host ""
+
+    # 未配置 PATH 时显示一行非阻塞提示(已配置则不显示)
+    $dirNorm = "$PSScriptRoot".TrimEnd('\').ToLower()
+    $pathConfigured = $false
+    foreach ($p in @($env:Path -split ';' | Where-Object { $_ -ne '' })) {
+        if ($p.TrimEnd('\').ToLower() -eq $dirNorm) { $pathConfigured = $true; break }
+    }
+    if (-not $pathConfigured) {
+        Write-Host "  Tip: press 'c' (or run 'myssh -c') to add this directory to PATH," -ForegroundColor DarkYellow
+        Write-Host "  then 'myssh' works from anywhere. New terminals pick it up." -ForegroundColor DarkYellow
+    }
     Write-Host ""
 }
 
@@ -650,6 +734,7 @@ if (Test-Path $legacyHostsFile) {
 #   n    - 手动添加一条记录(可指定别名)并立即连接
 #   r    - 重命名 myssh 记录的别名(同步改写 Host 行与标记行)
 #   d    - 删除 myssh 记录(只删标记块,手写条目请用 'e' 编辑)
+#   c    - 把脚本目录加入用户级 PATH(幂等,已配置则只提示)
 #   e    - 用记事本编辑 ~/.ssh/config(文件不存在会自动创建;
 #          关闭后自动校验标记块一致性,不一致时提示一键修复)
 #   i    - 从 known_hosts 导入历史主机(端口从 [host]:port 形式恢复;
@@ -766,6 +851,11 @@ do {
             $entry = $script:marked[$delNum - 1]
             Remove-ConfigBlock -Alias $entry.Alias
             Write-Host "[-] Deleted record #${delNum}: $($entry.Alias)" -ForegroundColor Magenta
+            Read-Host "Press Enter to continue..."
+        }
+
+        'c' {
+            Setup-MysshPath
             Read-Host "Press Enter to continue..."
         }
 
