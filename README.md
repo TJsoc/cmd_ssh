@@ -43,6 +43,7 @@
 .\myssh.ps1 user@host -p 2222    # 指定端口(端口会一并保存)
 .\myssh.ps1 -p 2222 user@host    # 参数顺序随意
 .\myssh.ps1 user@host -a aliyun  # 指定别名保存(别名只用于记录,不会传给 ssh)
+.\myssh.ps1 -t                   # 打印 SCP 文件传输速查 + 当前主机列表
 ```
 
 ### 在任意终端使用记录
