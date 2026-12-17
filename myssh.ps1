@@ -422,8 +422,8 @@ if ($sshArgs.Count -gt 0) {
 
 # ------------------------------------------------------------------------------
 # 函数:Format-Entry
-# 用途:菜单/提示里一条记录的"目标"显示串:"user@host -p 端口"
-#       (别名由调用方按列宽对齐后拼接)。
+# 用途:菜单/提示里一条记录的"目标"显示串:"user@host"
+#       (别名由调用方按列宽对齐后拼接;端口由调用方单独配色显示)。
 # ------------------------------------------------------------------------------
 function Format-Entry {
     param($e)
@@ -431,14 +431,28 @@ function Format-Entry {
     $s = ""
     if ($e.User) { $s += "$($e.User)@" }
     $s += $h
-    if ($e.Port) { $s += " -p $($e.Port)" }
     return $s
 }
 
 # ------------------------------------------------------------------------------
+# 函数:Write-SectionHeader
+# 用途:输出分节标题,形如 "── 标题 ─────────"(与顶部标题框同宽,深青色)。
+# ------------------------------------------------------------------------------
+function Write-SectionHeader {
+    param([string]$Text)
+    $label = " $Text "
+    $lineLen = 40 - $label.Length
+    if ($lineLen -lt 3) { $lineLen = 3 }
+    Write-Host ("  {0}{1}" -f $label, ("─" * $lineLen)) -ForegroundColor DarkCyan
+}
+
+# ------------------------------------------------------------------------------
 # 函数:Show-Menu
-# 用途:重新解析 config 并渲染菜单。分两个分区、编号连续,均带表头并对齐:
-#         "  #   ALIAS(按最长别名动态定宽)   TARGET"
+# 用途:重新解析 config 并渲染彩色菜单(Windows Terminal 16 色):
+#         顶部标题框 Cyan;分节标题 DarkCyan 带横线;表头 DarkGray;
+#         记录行 = 编号 Yellow + 别名 White + 目标 Gray + 端口 DarkYellow;
+#         手写行整体 DarkCyan/DarkGray 弱化;底部按键帮助 = 键名 Yellow + 说明 DarkGray。
+#       分两个分区、编号连续;别名列宽按最长别名动态对齐。
 #         上区 - myssh 管理的记录(标记块,可 'd' 删除、'r' 重命名)
 #         下区 - 手写的 config 条目(只能连接,不能通过脚本改动)
 # ------------------------------------------------------------------------------
@@ -456,35 +470,62 @@ function Show-Menu {
 
     try { Clear-Host } catch { }
 
-    Write-Host "=== SSH Host Manager ===" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "  ╔══════════════════════════════════════╗" -ForegroundColor Cyan
+    Write-Host "  ║           SSH Host Manager           ║" -ForegroundColor Cyan
+    Write-Host "  ╚══════════════════════════════════════╝" -ForegroundColor Cyan
     Write-Host ""
 
-    Write-Host "--- SSH records (myssh-managed) ---" -ForegroundColor Cyan
+    Write-SectionHeader "SSH records (myssh-managed)"
     if ($script:marked.Count -eq 0) {
-        Write-Host "  (no records yet - 'n' to add, 'i' to import known_hosts)"
+        Write-Host "    (no records yet - 'n' to add, 'i' to import known_hosts)" -ForegroundColor DarkGray
     } else {
-        Write-Host ("  #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
+        Write-Host ("    #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
         for ($i = 0; $i -lt $script:marked.Count; $i++) {
             $e = $script:marked[$i]
-            Write-Host ("  {0}. {1}  {2}" -f ($i + 1), $e.Alias.PadRight($script:aliasWidth), (Format-Entry $e))
+            Write-Host ("  {0,3}  " -f ($i + 1)) -ForegroundColor Yellow -NoNewline
+            Write-Host $e.Alias.PadRight($script:aliasWidth) -ForegroundColor White -NoNewline
+            Write-Host (Format-Entry $e) -ForegroundColor Gray -NoNewline
+            if ($e.Port) {
+                Write-Host "  -p $($e.Port)" -ForegroundColor DarkYellow
+            } else {
+                Write-Host ""
+            }
         }
     }
 
     Write-Host ""
-    Write-Host "--- Other ~/.ssh/config entries (hand-written) ---" -ForegroundColor Cyan
+    Write-SectionHeader "~/.ssh/config entries (hand-written)"
     if ($script:manual.Count -eq 0) {
-        Write-Host "  (none)"
+        Write-Host "    (none)" -ForegroundColor DarkGray
     } else {
+        Write-Host ("    #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
         $offset = $script:marked.Count
-        Write-Host ("  #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
         for ($i = 0; $i -lt $script:manual.Count; $i++) {
             $e = $script:manual[$i]
-            Write-Host ("  {0}. {1}  {2}" -f ($offset + $i + 1), $e.Alias.PadRight($script:aliasWidth), (Format-Entry $e)) -ForegroundColor DarkCyan
+            Write-Host ("  {0,3}  " -f ($offset + $i + 1)) -ForegroundColor DarkCyan -NoNewline
+            Write-Host $e.Alias.PadRight($script:aliasWidth) -ForegroundColor DarkCyan -NoNewline
+            Write-Host (Format-Entry $e) -ForegroundColor DarkGray -NoNewline
+            if ($e.Port) {
+                Write-Host "  -p $($e.Port)" -ForegroundColor DarkCyan
+            } else {
+                Write-Host ""
+            }
         }
     }
 
     Write-Host ""
-    Write-Host "Enter number to connect, 'n' add, 'r' rename, 'd' delete (myssh records only), 'e' edit config, 'i' import known_hosts, 'q' quit."
+    $total = $script:marked.Count + $script:manual.Count
+    $keys = @()
+    if ($total -gt 0) { $keys += @("[1-$total]", "connect") }
+    $keys += @("[n]", "add"), @("[r]", "rename"), @("[d]", "delete"), @("[e]", "edit"), @("[i]", "import"), @("[q]", "quit")
+    Write-Host "  " -NoNewline
+    for ($k = 0; $k -lt $keys.Count; $k += 2) {
+        Write-Host $keys[$k] -ForegroundColor Yellow -NoNewline
+        Write-Host " $($keys[$k + 1])   " -ForegroundColor DarkGray -NoNewline
+    }
+    Write-Host ""
+    Write-Host ""
 }
 
 # ------------------------------------------------------------------------------
@@ -521,7 +562,8 @@ if (Test-Path $legacyHostsFile) {
 # ------------------------------------------------------------------------------
 do {
     Show-Menu
-    $choice = Read-Host "Your choice"
+    Write-Host "  > " -ForegroundColor Cyan -NoNewline
+    $choice = Read-Host
     $markedCount = $script:marked.Count
 
     switch ($choice) {
@@ -702,13 +744,15 @@ do {
                 $num = [int]$choice
                 if ($num -ge 1 -and $num -le $markedCount) {
                     $e = $script:marked[$num - 1]
-                    Write-Host "Connecting to: $($e.Alias)  ($(Format-Entry $e))" -ForegroundColor Cyan
+                    $extra = ""; if ($e.Port) { $extra = " -p $($e.Port)" }
+                    Write-Host "Connecting to: $($e.Alias)  ($(Format-Entry $e)$extra)" -ForegroundColor Cyan
                     Invoke-Ssh -Tokens @($e.Alias)
                     exit
                 }
                 elseif ($num -gt $markedCount -and $num -le ($markedCount + $script:manual.Count)) {
                     $e = $script:manual[$num - $markedCount - 1]
-                    Write-Host "Connecting to: $($e.Alias)  ($(Format-Entry $e))" -ForegroundColor Cyan
+                    $extra = ""; if ($e.Port) { $extra = " -p $($e.Port)" }
+                    Write-Host "Connecting to: $($e.Alias)  ($(Format-Entry $e)$extra)" -ForegroundColor Cyan
                     Invoke-Ssh -Tokens @($e.Alias)
                     exit
                 }
