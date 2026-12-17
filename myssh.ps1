@@ -17,11 +17,13 @@
 #   .\myssh.ps1 user@host                直接连接并自动保存
 #   .\myssh.ps1 user@host -p 2222        指定端口连接并自动保存(端口一定保留)
 #   .\myssh.ps1 -p 2222 user@host        同上,参数顺序随意
+#   .\myssh.ps1 user@host -a aliyun      指定别名保存(别名只用于记录,不传给 ssh)
 #
 # ============================== 参数 ==============================
-#   -p / -Port  远程 SSH 端口(对应 ssh 的 -p)
-#   Target      第一个位置参数:user@host 或 host
-#   Rest        其余参数,原样透传给 ssh.exe
+#   -p / -Port   远程 SSH 端口(对应 ssh 的 -p)
+#   -a / -Alias  保存记录时使用的别名(可选;缺省自动生成 "主机名-端口")
+#   Target       第一个位置参数:user@host 或 host
+#   Rest         其余参数,原样透传给 ssh.exe
 #
 # 注意:-p 必须在这里显式声明。因为脚本使用了 [Parameter()] 特性后会成为
 #       "高级函数",PowerShell 会把未声明的 -p 当作通用参数 -PipelineVariable
@@ -29,6 +31,8 @@
 param(
     [Alias('p')]
     [string]$Port,
+    [Alias('a')]
+    [string]$Alias,
     [Parameter(Position = 0)]
     [string]$Target,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -116,7 +120,7 @@ function Read-HostsFile {
 #         HostName - 主机名(缺省时回退为别名)
 #         User     - 用户名
 #         Port     - 端口(缺省 22)
-#         Marked   - 是否为本脚本写入的标记块(可被 'd' 删除)
+#         Marked   - 是否为本脚本写入的标记块(可被 'd'/'r' 操作)
 # 说明:通配块(如 "Host *")是全局默认配置,不算连接记录,跳过;
 #       解析时顺便跟踪 myssh:begin/end 标记,给块内的条目打 Marked 标记。
 # ------------------------------------------------------------------------------
@@ -197,18 +201,45 @@ function Remove-ConfigBlock {
 }
 
 # ------------------------------------------------------------------------------
+# 函数:Rename-ConfigBlock
+# 用途:重命名一个 myssh 标记块的别名(供菜单 'r' 使用)。
+# 说明:同时改写块内的 "Host 别名" 行和首尾两个标记行,保证三者一致,
+#       之后 'd' 删除、再次 'r' 重命名仍然可用。
+#       只在标记块内做替换,手写条目和其他块不受影响。
+# 返回:$true = 改名成功;$false = 没找到对应标记块
+# ------------------------------------------------------------------------------
+function Rename-ConfigBlock {
+    param([string]$OldAlias, [string]$NewAlias)
+    if (-not (Test-Path $sshConfigFile)) { return $false }
+    $raw = [IO.File]::ReadAllText($sshConfigFile)
+    $pat = "(?ms)^# === myssh:begin:" + [regex]::Escape($OldAlias) + " ===\r?\n.*?# === myssh:end:" + [regex]::Escape($OldAlias) + " ===\r?\n?"
+    $m = [regex]::Match($raw, $pat)
+    if (-not $m.Success) { return $false }
+
+    $block = $m.Value
+    $block = $block -replace ('myssh:begin:' + [regex]::Escape($OldAlias)), ('myssh:begin:' + $NewAlias)
+    $block = $block -replace ('myssh:end:' + [regex]::Escape($OldAlias)), ('myssh:end:' + $NewAlias)
+    $block = $block -replace ("(?m)^Host " + [regex]::Escape($OldAlias) + "\r?$"), ("Host " + $NewAlias)
+
+    $raw = $raw.Remove($m.Index, $m.Length).Insert($m.Index, $block)
+    [IO.File]::WriteAllText($sshConfigFile, $raw, $utf8NoBom)
+    return $true
+}
+
+# ------------------------------------------------------------------------------
 # 函数:Add-SshRecord  (核心写入逻辑)
 # 用途:把一行记录 "user@host -p port" 解析后写入 config(带标记块)。
 # 去重:同一 user@host:port 已存在时不再添加,直接复用现有别名;
 #       开关 -AnyUser 表示只按 host:port 去重(供 'i' 导入使用,
 #       因为 known_hosts 里没有用户名信息)。
-# 别名:自动生成为 "主机名-端口"(-p 22 时省略端口);若与现有别名冲突,
+# 别名:优先使用 -PreferredAlias 指定的别名(合法且未被占用时);
+#       否则自动生成 "主机名-端口"(-p 22 时省略端口);若与现有别名冲突,
 #       依次尝试加 "-用户名"、"-2"、"-3" ...,保证全局唯一,
 #       且绝不会撞上手写的 Host 别名。
 # 返回:@{ Alias = 别名; Added = $true/$false(是否新写入) }
 # ------------------------------------------------------------------------------
 function Add-SshRecord {
-    param([string]$Record, [switch]$AnyUser)
+    param([string]$Record, [switch]$AnyUser, [string]$PreferredAlias)
     $tokens = @($Record -split '\s+' | Where-Object { $_ -ne "" })
     if ($tokens.Count -eq 0) { return $null }
 
@@ -235,17 +266,24 @@ function Add-SshRecord {
         }
     }
 
-    # 生成不冲突的别名
+    # 生成别名:优先用指定的,不合法或被占用则回落到自动生成
     $taken = @($all | ForEach-Object { $_.Alias })
-    $base = ($hostName -replace '[^A-Za-z0-9._-]', '-')
-    if ($port -ne "" -and $port -ne "22") { $base = "$base-$port" }
-    $alias = $base
-    if ($taken -contains $alias -and $user -ne "") {
-        $cand = "$base-$user"
-        if ($taken -notcontains $cand) { $alias = $cand }
+    if ($PreferredAlias -notmatch '^[A-Za-z0-9._-]+$') { $PreferredAlias = "" }
+    $alias = ""
+    if ($PreferredAlias -ne "" -and $taken -notcontains $PreferredAlias) {
+        $alias = $PreferredAlias
     }
-    $n = 2
-    while ($taken -contains $alias) { $alias = "$base-$n"; $n++ }
+    if ($alias -eq "") {
+        $base = ($hostName -replace '[^A-Za-z0-9._-]', '-')
+        if ($port -ne "" -and $port -ne "22") { $base = "$base-$port" }
+        $alias = $base
+        if ($taken -contains $alias -and $user -ne "") {
+            $cand = "$base-$user"
+            if ($taken -notcontains $cand) { $alias = $cand }
+        }
+        $n = 2
+        while ($taken -contains $alias) { $alias = "$base-$n"; $n++ }
+    }
 
     Add-ConfigBlock -Alias $alias -HostName $hostName -User $user -Port $port
     return @{ Alias = $alias; Added = $true }
@@ -273,7 +311,8 @@ if ($sshArgs.Count -gt 0) {
         exit 1
     }
 
-    $r = Add-SshRecord $cmd
+    # -a 指定的别名只用于保存记录,不会传给 ssh
+    $r = Add-SshRecord $cmd -PreferredAlias $Alias
     if ($r -and $r.Added) {
         Write-Host "[+] Added new host: $cmd  (alias: $($r.Alias))" -ForegroundColor Green
     }
@@ -289,7 +328,8 @@ if ($sshArgs.Count -gt 0) {
 
 # ------------------------------------------------------------------------------
 # 函数:Format-Entry
-# 用途:菜单条目的显示格式化:"别名  ->  user@host -p 端口"
+# 用途:菜单/提示里一条记录的"目标"显示串:"user@host -p 端口"
+#       (别名由调用方按列宽对齐后拼接)。
 # ------------------------------------------------------------------------------
 function Format-Entry {
     param($e)
@@ -298,19 +338,27 @@ function Format-Entry {
     if ($e.User) { $s += "$($e.User)@" }
     $s += $h
     if ($e.Port) { $s += " -p $($e.Port)" }
-    return "$($e.Alias)  ->  $s"
+    return $s
 }
 
 # ------------------------------------------------------------------------------
 # 函数:Show-Menu
-# 用途:重新解析 config 并渲染菜单。分两个分区、编号连续:
-#         上区 - myssh 管理的记录(标记块,可按 'd' 删除)
-#         下区 - 手写的 config 条目(只能连接,不能通过脚本删除)
+# 用途:重新解析 config 并渲染菜单。分两个分区、编号连续,均带表头并对齐:
+#         "  #   ALIAS(按最长别名动态定宽)   TARGET"
+#         上区 - myssh 管理的记录(标记块,可 'd' 删除、'r' 重命名)
+#         下区 - 手写的 config 条目(只能连接,不能通过脚本改动)
 # ------------------------------------------------------------------------------
 function Show-Menu {
     $script:configHosts = Get-SshConfigHosts
     $script:marked = @($script:configHosts | Where-Object { $_.Marked })
     $script:manual = @($script:configHosts | Where-Object { -not $_.Marked })
+
+    # 别名列宽 = 所有条目里最长的别名 + 2(至少容纳表头 "ALIAS" + 间距)
+    $script:aliasWidth = 5
+    foreach ($e in $script:configHosts) {
+        if ($e.Alias.Length -gt $script:aliasWidth) { $script:aliasWidth = $e.Alias.Length }
+    }
+    $script:aliasWidth += 2
 
     try { Clear-Host } catch { }
 
@@ -321,8 +369,10 @@ function Show-Menu {
     if ($script:marked.Count -eq 0) {
         Write-Host "  (no records yet - 'n' to add, 'i' to import known_hosts)"
     } else {
+        Write-Host ("  #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
         for ($i = 0; $i -lt $script:marked.Count; $i++) {
-            Write-Host ("  {0}. {1}" -f ($i + 1), (Format-Entry $script:marked[$i]))
+            $e = $script:marked[$i]
+            Write-Host ("  {0}. {1}  {2}" -f ($i + 1), $e.Alias.PadRight($script:aliasWidth), (Format-Entry $e))
         }
     }
 
@@ -332,13 +382,15 @@ function Show-Menu {
         Write-Host "  (none)"
     } else {
         $offset = $script:marked.Count
+        Write-Host ("  #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
         for ($i = 0; $i -lt $script:manual.Count; $i++) {
-            Write-Host ("  {0}. {1}" -f ($offset + $i + 1), (Format-Entry $script:manual[$i])) -ForegroundColor DarkCyan
+            $e = $script:manual[$i]
+            Write-Host ("  {0}. {1}  {2}" -f ($offset + $i + 1), $e.Alias.PadRight($script:aliasWidth), (Format-Entry $e)) -ForegroundColor DarkCyan
         }
     }
 
     Write-Host ""
-    Write-Host "Enter number to connect, 'n' add, 'd' delete (myssh records only), 'e' edit config, 'i' import known_hosts, 'q' quit."
+    Write-Host "Enter number to connect, 'n' add, 'r' rename, 'd' delete (myssh records only), 'e' edit config, 'i' import known_hosts, 'q' quit."
 }
 
 # ------------------------------------------------------------------------------
@@ -364,7 +416,8 @@ if (Test-Path $legacyHostsFile) {
 # ------------------------------------------------------------------------------
 # 主循环:显示菜单 -> 读取选择 -> 分发
 #   数字 - 连接(上区/下区统一按编号;连接用别名,ssh 自己读 config)
-#   n    - 手动添加一条记录并立即连接
+#   n    - 手动添加一条记录(可指定别名)并立即连接
+#   r    - 重命名 myssh 记录的别名(同步改写 Host 行与标记行)
 #   d    - 删除 myssh 记录(只删标记块,手写条目请用 'e' 编辑)
 #   e    - 用记事本编辑 ~/.ssh/config(文件不存在会自动创建)
 #   i    - 从 known_hosts 导入历史主机(端口从 [host]:port 形式恢复;
@@ -389,7 +442,8 @@ do {
                 continue
             }
 
-            $r = Add-SshRecord $new
+            $myAlias = (Read-Host "Alias for this record (Enter = auto, e.g. aliyun)").Trim()
+            $r = Add-SshRecord $new -PreferredAlias $myAlias
             if ($r -and $r.Added) {
                 Write-Host "[+] Added: $new  (alias: $($r.Alias))" -ForegroundColor Green
             } else {
@@ -398,6 +452,60 @@ do {
 
             Invoke-SshRecord $new
             exit
+        }
+
+        'r' {
+            if ($script:marked.Count -eq 0) {
+                Write-Host "No myssh records to rename."
+                Read-Host "Press Enter to continue..."
+                continue
+            }
+
+            $rnNumStr = Read-Host "Enter the number to rename (myssh records only)"
+            if (-not ($rnNumStr -match "^\d+$")) {
+                Write-Host "Error: Please enter a valid number." -ForegroundColor Red
+                Read-Host "Press Enter to continue..."
+                continue
+            }
+
+            $rnNum = [int]$rnNumStr
+            if ($rnNum -le 0 -or $rnNum -gt $script:marked.Count) {
+                Write-Host "Error: Number out of range (1-$($script:marked.Count))." -ForegroundColor Red
+                Read-Host "Press Enter to continue..."
+                continue
+            }
+
+            $entry = $script:marked[$rnNum - 1]
+            $newAlias = (Read-Host "New alias for '$($entry.Alias)' (e.g. aliyun)").Trim()
+            if ([string]::IsNullOrEmpty($newAlias)) { continue }
+
+            if ($newAlias -notmatch '^[A-Za-z0-9._-]+$') {
+                Write-Host "Error: Alias may only contain letters, digits, dot, underscore and dash." -ForegroundColor Red
+                Read-Host "Press Enter to continue..."
+                continue
+            }
+            if ($newAlias -eq $entry.Alias) {
+                Write-Host "[i] Alias unchanged." -ForegroundColor Yellow
+                Read-Host "Press Enter to continue..."
+                continue
+            }
+
+            $dup = $false
+            foreach ($e in $script:configHosts) {
+                if ($e.Alias -eq $newAlias) { $dup = $true; break }
+            }
+            if ($dup) {
+                Write-Host "Error: Alias '$newAlias' is already in use." -ForegroundColor Red
+                Read-Host "Press Enter to continue..."
+                continue
+            }
+
+            if (Rename-ConfigBlock -OldAlias $entry.Alias -NewAlias $newAlias) {
+                Write-Host "[~] Renamed: $($entry.Alias) -> $newAlias" -ForegroundColor Green
+            } else {
+                Write-Host "Error: Marked block not found for '$($entry.Alias)'." -ForegroundColor Red
+            }
+            Read-Host "Press Enter to continue..."
         }
 
         'd' {
@@ -480,13 +588,13 @@ do {
                 $num = [int]$choice
                 if ($num -ge 1 -and $num -le $markedCount) {
                     $e = $script:marked[$num - 1]
-                    Write-Host "Connecting to: $(Format-Entry $e)" -ForegroundColor Cyan
+                    Write-Host "Connecting to: $($e.Alias)  ($(Format-Entry $e))" -ForegroundColor Cyan
                     Invoke-Ssh -Tokens @($e.Alias)
                     exit
                 }
                 elseif ($num -gt $markedCount -and $num -le ($markedCount + $script:manual.Count)) {
                     $e = $script:manual[$num - $markedCount - 1]
-                    Write-Host "Connecting to: $(Format-Entry $e)" -ForegroundColor Cyan
+                    Write-Host "Connecting to: $($e.Alias)  ($(Format-Entry $e))" -ForegroundColor Cyan
                     Invoke-Ssh -Tokens @($e.Alias)
                     exit
                 }
