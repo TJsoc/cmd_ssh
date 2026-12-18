@@ -725,7 +725,8 @@ if ($Help) {
 
     Write-Host "  菜单按键:" -ForegroundColor Cyan
     Write-Host "    数字 连接  |  n 添加  |  r 重命名  |  d 删除(myssh 记录)" -ForegroundColor Gray
-    Write-Host "    c 加入 PATH  |  e 编辑 config  |  i 导入 known_hosts  |  q 退出" -ForegroundColor Gray
+    Write-Host "    c 加入 PATH  |  e 编辑 config  |  i 导入 known_hosts" -ForegroundColor Gray
+    Write-Host "    k 推送公钥到主机(免密)  |  q 退出" -ForegroundColor Gray
     Write-Host ""
 
     Write-Host "  存储(遵循 Windows OpenSSH 习惯,都在 ~/.ssh\ 下):" -ForegroundColor Cyan
@@ -888,7 +889,7 @@ function Show-Menu {
     $total = $script:marked.Count + $script:manual.Count
     $keys = @()
     if ($total -gt 0) { $keys += @("[1-$total]", "connect") }
-    $keys += @("[n]", "add"), @("[r]", "rename"), @("[d]", "delete"), @("[c]", "PATH"), @("[e]", "edit"), @("[i]", "import"), @("[q]", "quit")
+    $keys += @("[n]", "add"), @("[r]", "rename"), @("[d]", "delete"), @("[c]", "PATH"), @("[e]", "edit"), @("[i]", "import"), @("[k]", "pushkey"), @("[q]", "quit")
     Write-Host "  " -NoNewline
     for ($k = 0; $k -lt $keys.Count; $k += 2) {
         Write-Host $keys[$k] -ForegroundColor Yellow -NoNewline
@@ -907,6 +908,126 @@ function Show-Menu {
         Write-Host "  then 'myssh' works from anywhere. New terminals pick it up." -ForegroundColor DarkYellow
     }
     Write-Host ""
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Get-LocalPubKey
+# 用途:选择本机要推送的公钥,返回 .pub 完整路径(没有/取消返回 $null)。
+# 规则:优先 id_ed25519;只有一把直接用;多把列出让用户选(回车默认 1);
+#       一把都没有则引导先运行 myssh -g 生成。
+# ------------------------------------------------------------------------------
+function Get-LocalPubKey {
+    $sshDir = "$env:USERPROFILE\.ssh"
+    $cands = @()
+    foreach ($n in @('id_ed25519', 'id_ecdsa', 'id_rsa')) {
+        if ((Test-Path (Join-Path $sshDir $n)) -and (Test-Path (Join-Path $sshDir "$n.pub"))) {
+            $cands += (Join-Path $sshDir "$n.pub")
+        }
+    }
+    if ($cands.Count -eq 0) {
+        Write-Host "[!] 未检测到本机密钥对(~/.ssh/id_ed25519 等)。" -ForegroundColor Red
+        Write-Host "    先运行: myssh -g  生成密钥(建议同时设置口令)。" -ForegroundColor Yellow
+        return $null
+    }
+    if ($cands.Count -eq 1) { return $cands[0] }
+
+    Write-Host "[i] 检测到多把密钥:" -ForegroundColor Yellow
+    for ($i = 0; $i -lt $cands.Count; $i++) {
+        $cmt = (((Get-Content $cands[$i] -TotalCount 1) -split ' ') | Select-Object -Last 1)
+        Write-Host ("    {0}. {1}  ({2})" -f ($i + 1), (Split-Path $cands[$i] -Leaf), $cmt) -ForegroundColor Yellow
+    }
+    $ans = (Read-Host "选择要推送的公钥 (回车=1)").Trim()
+    $idx = 1
+    if ($ans -match '^\d+$') { $idx = [int]$ans }
+    if ($idx -lt 1 -or $idx -gt $cands.Count) { $idx = 1 }
+    return $cands[$idx - 1]
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Invoke-KeyPush  (菜单 'k')
+# 用途:把本机公钥推送到选中的主机,等效 ssh-copy-id(Windows OpenSSH 没带)。
+# 选主机:输入菜单编号(含手写区)或别名——别名决定"用户@主机",所见即所得。
+# 推送:单连接幂等命令(建目录+修权限+grep 查重+按需追加),重复执行无副作用;
+#       公钥作为命令行参数传递(echo '...'),避开 PowerShell 管道写入 CRLF 的坑。
+# 验证:可选运行 ssh -o PasswordAuthentication=no(不用 BatchMode——它会连
+#       密钥口令提示一起禁掉,密钥带口令且未开 agent 时会假失败);
+#       失败时提示检查服务器 PubkeyAuthentication(常见坑)。
+# ------------------------------------------------------------------------------
+function Invoke-KeyPush {
+    if (-not (Get-SshPath)) {
+        Write-Host "Error: OpenSSH client not found (install it first)." -ForegroundColor Red
+        return
+    }
+    $pubPath = Get-LocalPubKey
+    if (-not $pubPath) { return }
+
+    $total = $script:marked.Count + $script:manual.Count
+    if ($total -eq 0) {
+        Write-Host "[!] 还没有任何主机记录,先 'n' 添加或 'i' 导入。" -ForegroundColor Red
+        return
+    }
+
+    $sel = (Read-Host "推送到哪台?输入编号 (1-$total) 或别名").Trim()
+    if ([string]::IsNullOrEmpty($sel)) { return }
+
+    $entry = $null
+    $mc = $script:marked.Count
+    if ($sel -match '^\d+$') {
+        $num = [int]$sel
+        if ($num -ge 1 -and $num -le $mc) { $entry = $script:marked[$num - 1] }
+        elseif ($num -gt $mc -and $num -le $total) { $entry = $script:manual[$num - $mc - 1] }
+        else {
+            Write-Host "Error: Number out of range (1-$total)." -ForegroundColor Red
+            return
+        }
+    }
+    else {
+        foreach ($e in ($script:marked + $script:manual)) {
+            if ($e.Alias -eq $sel) { $entry = $e; break }
+        }
+        if (-not $entry) {
+            Write-Host "Error: 没有叫 '$sel' 的别名(输入菜单编号,或列表中的别名)。" -ForegroundColor Red
+            return
+        }
+    }
+
+    $pub = (Get-Content $pubPath -TotalCount 1).Trim()
+    $body = ($pub -split ' ')[1]
+    $cmt = ($pub -split ' ') | Select-Object -Last 1
+    if ($pub -match "'") {
+        Write-Host "Error: 公钥内容包含单引号,为避免破坏远端命令已中止。" -ForegroundColor Red
+        return
+    }
+
+    Write-Host ""
+    Write-Host ("[i] 将把 {0} ({1}) 推送到: {2}  ({3})" -f (Split-Path $pubPath -Leaf), $cmt, $entry.Alias, (Format-Entry $entry)) -ForegroundColor Cyan
+    Write-Host "    已装过会自动跳过(幂等);执行时可能要输一次服务器密码或密钥口令。" -ForegroundColor Gray
+    $ans = (Read-Host "确认? (y/n)").Trim()
+    if ($ans -ne 'y' -and $ans -ne 'Y') {
+        Write-Host "[i] 已取消。" -ForegroundColor Yellow
+        return
+    }
+
+    $remote = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && grep -qF '$body' ~/.ssh/authorized_keys 2>/dev/null || echo '$pub' >> ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys"
+    Invoke-Ssh -Tokens @($entry.Alias, $remote)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[-] 推送失败(退出码 $LASTEXITCODE):密码错误,或目标不是 Linux 服务器。" -ForegroundColor Red
+        return
+    }
+    Write-Host "[+] 推送命令执行完成(已装过则为无操作)。" -ForegroundColor Green
+
+    $ans = (Read-Host "现在验证公钥登录? (y/n)").Trim()
+    if ($ans -eq 'y' -or $ans -eq 'Y') {
+        Invoke-Ssh -Tokens @('-o', 'PasswordAuthentication=no', $entry.Alias, 'exit')
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[+] 公钥登录已生效:以后连接这台不再需要服务器密码。" -ForegroundColor Green
+        }
+        else {
+            Write-Host "[!] 公钥登录未生效。推送成功但服务器不认公钥时,最常见原因:" -ForegroundColor Red
+            Write-Host "    服务器 /etc/ssh/sshd_config 里 PubkeyAuthentication no" -ForegroundColor Yellow
+            Write-Host "    -> 改为 yes 并 systemctl restart ssh,然后回来再按 k 验证。" -ForegroundColor Yellow
+        }
+    }
 }
 
 # ------------------------------------------------------------------------------
@@ -940,6 +1061,8 @@ if (Test-Path $legacyHostsFile) {
 #          关闭后自动校验标记块一致性,不一致时提示一键修复)
 #   i    - 从 known_hosts 导入历史主机(端口从 [host]:port 形式恢复;
 #          哈希条目 |1|... 与 @revoked/@cert-authority 标记行跳过)
+#   k    - 把本机公钥推送到选中主机(等效 ssh-copy-id;单连接幂等,
+#          推送后可选验证公钥登录)
 #   q    - 退出
 # ------------------------------------------------------------------------------
 do {
@@ -1122,6 +1245,11 @@ do {
 
             Write-Host "[+] Imported $imported host(s) from known_hosts." -ForegroundColor Green
             Write-Host "    (known_hosts has no user names - press 'e' to add User lines if needed)" -ForegroundColor Yellow
+            Read-Host "Press Enter to continue..."
+        }
+
+        'k' {
+            Invoke-KeyPush
             Read-Host "Press Enter to continue..."
         }
 
