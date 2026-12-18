@@ -21,6 +21,7 @@
 #   .\myssh.ps1 -t                       打印 SCP 文件传输速查 + 当前主机列表
 #   .\myssh.ps1 -h                       打印帮助(用法/菜单按键/存储说明)
 #   .\myssh.ps1 -c                       把脚本目录加入用户 PATH(免输完整路径)
+#   .\myssh.ps1 -g                       引导调用 ssh-keygen 生成本机密钥对
 #
 # ============================== 参数 ==============================
 #   -p / -Port      远程 SSH 端口(对应 ssh 的 -p)
@@ -28,6 +29,8 @@
 #   -t / -Tips      打印 SCP 文件传输速查和当前主机列表,然后退出(不连接)
 #   -h / -Help      打印帮助信息,然后退出(不连接)
 #   -c / -SetupPath 把脚本目录加入用户级 PATH,然后退出(幂等,已配置则只提示)
+#   -g / -GenKey    引导调用 ssh-keygen -t ed25519 生成本机密钥对(交互式,
+#                   保存路径与口令由 ssh-keygen 自己问,myssh 不经手口令)
 #   Target          第一个位置参数:user@host 或 host(必须以字母/数字开头,
 #                   以 "-h" 之类选项被误存为主机记录)
 #   Rest            其余参数,原样透传给 ssh.exe
@@ -46,6 +49,8 @@ param(
     [switch]$Help,
     [Alias('c')]
     [switch]$SetupPath,
+    [Alias('g')]
+    [switch]$GenKey,
     [Parameter(Position = 0)]
     [string]$Target,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -502,6 +507,201 @@ if ($SetupPath) {
     exit 0
 }
 
+# ------------------------------------------------------------------------------
+# 函数:Get-KeygenPath
+# 用途:定位 ssh-keygen.exe(与 ssh.exe 同目录:优先系统自带,其次 PATH);
+#       找不到返回 $null。
+# ------------------------------------------------------------------------------
+function Get-KeygenPath {
+    $p = "C:\Windows\System32\OpenSSH\ssh-keygen.exe"
+    if (Test-Path $p) { return $p }
+    $c = Get-Command ssh-keygen -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    return $null
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Test-KeyNoPassphrase
+# 用途:判断私钥是否"没有口令"——直接解析私钥文件,不调用 ssh-keygen。
+#       旧 PEM 格式:加密文件含 "Proc-Type: ...,ENCRYPTED" 头;
+#       新 OpenSSH 格式:base64 解码后含 "bcrypt"/"aes256-ctr" 即有口令。
+#       解析失败按"有口令"处理(保守方向:不去动它)。
+# 说明:不用 `ssh-keygen -y -P ""` 检测——PowerShell 5.1 传给原生命令的
+#       空字符串参数会被丢弃,-P 变成缺参,检测行为不可靠。
+# ------------------------------------------------------------------------------
+function Test-KeyNoPassphrase {
+    param([string]$KeyPath)
+    try {
+        $lines = Get-Content $KeyPath -Encoding ASCII
+    } catch { return $false }
+    if ($lines -match '^Proc-Type: .*ENCRYPTED') { return $false }
+    $body = ($lines | Where-Object { $_ -notmatch '^-----' }) -join ''
+    if ($body -eq '') { return $false }
+    try {
+        $raw = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($body))
+        return ($raw -notmatch 'bcrypt|aes256-ctr')
+    } catch { return $false }
+}
+
+# ------------------------------------------------------------------------------
+# 函数:Show-GenKeyFooter
+# 用途:-g 流程结束时的公共收尾:密钥位置说明、推送公钥命令模板(仅新生成
+#       时显示)、ssh-agent 提示(只打印命令,不自动修改系统服务)。
+# ------------------------------------------------------------------------------
+function Show-GenKeyFooter {
+    param([bool]$ShowPush)
+    $sshDir = "$env:USERPROFILE\.ssh"
+    Write-Host ""
+    Write-Host ("    {0}  " -f "$sshDir\id_ed25519") -NoNewline
+    Write-Host "(私钥:保密,绝不外传/提交 git)" -ForegroundColor DarkGray
+    Write-Host ("    {0}  " -f "$sshDir\id_ed25519.pub") -NoNewline
+    Write-Host "(公钥:可放心分发)" -ForegroundColor DarkGray
+    if ($ShowPush) {
+        Write-Host "    下一步:把公钥推到服务器实现免密(推送时需输一次服务器密码):" -ForegroundColor Cyan
+        Write-Host '      ssh <别名> "echo ''$(Get-Content ~\.ssh\id_ed25519.pub)'' >> ~/.ssh/authorized_keys"' -ForegroundColor Gray
+    }
+    Write-Host "    提示:设置口令后每次连接会要求输入一次;想少输可启用 ssh-agent" -ForegroundColor DarkGray
+    Write-Host "          (管理员 PowerShell): Get-Service ssh-agent | Set-Service -StartupType Automatic" -ForegroundColor DarkGray
+    Write-Host "                             Start-Service ssh-agent" -ForegroundColor DarkGray
+    Write-Host "          启用后首次使用输一次口令,agent 记在内存;myssh 不会自动修改该服务。" -ForegroundColor DarkGray
+}
+
+# ==============================
+# 开关:-g -> 引导生成 SSH 密钥对 / 给现有密钥设置口令,然后退出
+# 说明:生成只传必须参数 -t ed25519;保存路径与口令由 ssh-keygen 交互式询问
+#       (刻意不用 -N:口令上命令行会进进程列表/历史,myssh 不经手口令)。
+# ==============================
+if ($GenKey) {
+    $kg = Get-KeygenPath
+    if (-not $kg) {
+        Write-Host "错误: 未找到 ssh-keygen,请先安装 OpenSSH 客户端" -ForegroundColor Red
+        Write-Host "      设置 > 应用 > 可选功能 > OpenSSH 客户端" -ForegroundColor Yellow
+        exit 1
+    }
+
+    $sshDir = "$env:USERPROFILE\.ssh"
+
+    # ---------- 检测已有密钥 ----------
+    $found = @()
+    foreach ($n in @('id_ed25519', 'id_ecdsa', 'id_rsa')) {
+        if ((Test-Path (Join-Path $sshDir $n)) -and (Test-Path (Join-Path $sshDir "$n.pub"))) {
+            $found += $n
+        }
+    }
+
+    $action = ""    # new / addpass:<名称>
+
+    if ($found.Count -eq 0) {
+        $action = "new"
+    }
+    else {
+        Write-Host "[i] 检测到已有密钥对:" -ForegroundColor Yellow
+        foreach ($n in $found) {
+            $comment = ((Get-Content (Join-Path $sshDir "$n.pub") -TotalCount 1) -split '\s+') | Select-Object -Last 1
+            $state = "已设口令"
+            if (Test-KeyNoPassphrase (Join-Path $sshDir $n)) { $state = "无口令" }
+            Write-Host ("    {0}  注释: {1}  [{2}]" -f $n, $comment, $state) -ForegroundColor Yellow
+        }
+        Write-Host ""
+
+        $noPassKeys = @()
+        foreach ($n in $found) {
+            if (Test-KeyNoPassphrase (Join-Path $sshDir $n)) { $noPassKeys += $n }
+        }
+
+        if ($noPassKeys.Count -gt 0) {
+            # 有无口令的密钥:默认就地加口令(公钥不变,服务器零影响)
+            $target = $noPassKeys[0]
+            Write-Host ("[!] {0} 没有口令保护:文件被拿走即可冒用。" -f $target) -ForegroundColor DarkYellow
+            Write-Host "[i] 推荐:就地给它加口令——公钥不变,所有已配置的服务器不受影响;" -ForegroundColor Cyan
+            Write-Host "    也可以改为生成一把全新密钥(需要向所有服务器重新推送公钥)。" -ForegroundColor Gray
+            $ans = (Read-Host "给 $target 加口令?(回车/y=加口令[推荐] / n=生成新密钥)").Trim()
+            if ($ans -eq '' -or $ans -eq 'y' -or $ans -eq 'Y') { $action = "addpass:$target" }
+            else { $action = "new" }
+        }
+        else {
+            Write-Host "[i] 现有密钥均已设置口令,处于保护状态。" -ForegroundColor Green
+            $ans = (Read-Host "仍要生成一把新密钥?(y/n)").Trim()
+            if ($ans -eq 'y' -or $ans -eq 'Y') { $action = "new" }
+            else {
+                Write-Host "[i] 完成,未做任何更改。" -ForegroundColor Yellow
+                exit 0
+            }
+        }
+    }
+
+    # ---------- 分支一:给现有密钥就地加口令 ----------
+    if ($action -like "addpass:*") {
+        $keyPath = Join-Path $sshDir ($action -replace '^addpass:', '')
+        Write-Host ""
+        Write-Host "[i] 即将运行: ssh-keygen -p(修改口令)" -ForegroundColor Cyan
+        Write-Host "    它会依次问:旧口令(当前为空,直接回车)、新口令两遍。" -ForegroundColor Gray
+        Write-Host "    口令只交给 ssh-keygen,myssh 不经手;忘记口令无法找回。" -ForegroundColor DarkGray
+        Write-Host ""
+        & $kg -p -f $keyPath
+        if ($LASTEXITCODE -eq 0 -and -not (Test-KeyNoPassphrase $keyPath)) {
+            Write-Host ""
+            Write-Host "[+] 口令设置成功。" -ForegroundColor Green
+            Show-GenKeyFooter -ShowPush $false
+        }
+        else {
+            Write-Host "[-] 口令未设置成功(退出码 $LASTEXITCODE)。" -ForegroundColor Yellow
+        }
+        exit 0
+    }
+
+    # ---------- 分支二:生成新密钥 ----------
+    Write-Host ""
+    Write-Host "[i] 即将运行: ssh-keygen -t ed25519" -ForegroundColor Cyan
+    Write-Host "    它会依次问三件事:" -ForegroundColor Gray
+    Write-Host "      1. 保存路径        -> 直接回车,使用默认 (~\.ssh\id_ed25519)" -ForegroundColor Gray
+    Write-Host "      2. passphrase 口令  -> 建议设置:给私钥文件上锁,每次连接时输入一次" -ForegroundColor Gray
+    Write-Host "      3. 再输一遍口令确认" -ForegroundColor Gray
+    Write-Host "    口令只交给 ssh-keygen,myssh 不经手;忘记口令无法找回。" -ForegroundColor DarkGray
+    if (Test-Path (Join-Path $sshDir 'id_ed25519')) {
+        Write-Host "    注意:默认路径已有密钥,它还会问一次 Overwrite (y/n)。" -ForegroundColor DarkYellow
+    }
+    Write-Host ""
+
+    & $kg -t ed25519
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[-] ssh-keygen 退出码 $LASTEXITCODE(未生成或已取消)。" -ForegroundColor Yellow
+        exit 0
+    }
+
+    $newKey = Join-Path $sshDir "id_ed25519"
+    $newPub = "$newKey.pub"
+    if (-not (Test-Path $newPub)) {
+        Write-Host "[-] 未检测到新生成的公钥($newPub)。" -ForegroundColor Yellow
+        exit 0
+    }
+
+    # ---------- 生成后验证:口令为空则提供补救 ----------
+    if (Test-KeyNoPassphrase $newKey) {
+        Write-Host ""
+        $ans = (Read-Host "[!] 检测到口令为空——使用时不会被要求输口令,文件被拿走即可冒用。现在补设吗?(y/n)").Trim()
+        if ($ans -eq 'y' -or $ans -eq 'Y') {
+            & $kg -p -f $newKey
+            if (-not (Test-KeyNoPassphrase $newKey)) {
+                Write-Host "[+] 口令设置成功。" -ForegroundColor Green
+            }
+            else {
+                Write-Host "[!] 仍未设置口令。" -ForegroundColor Red
+            }
+        }
+        else {
+            Write-Host "[!] 已跳过:此密钥没有口令保护,任何拿到私钥文件的人都可以冒用你。" -ForegroundColor Red
+            Write-Host "    后悔随时可补: ssh-keygen -p -f ~\.ssh\id_ed25519" -ForegroundColor DarkYellow
+        }
+    }
+    else {
+        Write-Host "[+] 密钥已生成,且带有口令保护。" -ForegroundColor Green
+    }
+
+    Show-GenKeyFooter -ShowPush $true
+    exit 0
+}
+
 # ==============================
 # 开关:-h -> 打印帮助信息,然后退出
 # ==============================
@@ -519,6 +719,7 @@ if ($Help) {
     Write-Host "    myssh user@host -a aliyun      指定别名保存(别名不传给 ssh)" -ForegroundColor Gray
     Write-Host "    myssh -t                       SCP 文件传输速查 + 当前主机列表" -ForegroundColor Gray
     Write-Host "    myssh -c                       把脚本目录加入用户 PATH(免完整路径)" -ForegroundColor Gray
+    Write-Host "    myssh -g                       引导生成 SSH 密钥对 / 给现有密钥加口令" -ForegroundColor Gray
     Write-Host "    myssh -h                       本帮助" -ForegroundColor Gray
     Write-Host ""
 

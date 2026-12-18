@@ -56,6 +56,7 @@
 .\myssh.ps1 user@host -a aliyun  # 指定别名保存(别名只用于记录,不会传给 ssh)
 .\myssh.ps1 -t                   # 打印 SCP 文件传输速查 + 当前主机列表
 .\myssh.ps1 -c                   # 把脚本目录加入用户 PATH(免输完整路径)
+.\myssh.ps1 -g                   # 引导生成 SSH 密钥对 / 给现有密钥加口令
 .\myssh.ps1 -h                   # 打印帮助(用法/菜单按键/存储说明)
 ```
 
@@ -75,6 +76,19 @@ scp report.pdf aliyun:/tmp/      # 上传
 scp aliyun:/var/log/app.log .    # 下载到当前目录
 scp -r mydir aliyun:/opt/        # 整个目录
 ```
+
+### 密钥与免密登录(`-g`)
+
+`.\myssh.ps1 -g` 按当前状态引导(全程中文提示,口令只交给 ssh-keygen 交互,myssh 不经手):
+
+- 没有密钥 → 引导运行 `ssh-keygen -t ed25519` 生成(建议设置 passphrase 给私钥上锁);
+  生成后若检测到口令为空,会提示就地补设
+- 有密钥但无口令 → **默认推荐就地加口令**(`ssh-keygen -p`,公钥不变、服务器零影响),也可改生成新密钥
+- 已有口令 → 提示处于保护状态,按需再生成新的
+
+结束后打印推送公钥实现免密的命令模板,以及可选的 ssh-agent 启用方法(仅提示,不自动修改服务)。
+
+> 注:私钥口令忘记无法找回;OpenSSH 从不保存任何登录密码。
 
 ## 环境要求
 
