@@ -753,10 +753,9 @@ if ($Tips) {
     # 单一列表:脚本管理的记录在前、手写条目在后,连续编号(与菜单一致)
     $tipRows = @(@($all | Where-Object { $_.Marked }) + @($all | Where-Object { -not $_.Marked }))
 
-    # 示例命令里代入第一个别名(没有记录时用占位符)
-    $first = $null
-    if ($tipRows.Count -gt 0) { $first = $tipRows[0].Alias }
-    if (-not $first) { $first = "<别名>" }
+    # 示例命令一律用通用占位符:别名可能是真实 IP 或含用户名,
+    # 打到屏幕/截图就暴露了,示例不代入真实别名
+    $first = "<别名>"
 
     # 别名列宽(与菜单同规则:最长别名 + 2)
     $script:aliasWidth = 5
