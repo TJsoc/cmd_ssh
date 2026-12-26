@@ -424,21 +424,19 @@ function Format-Entry {
 # ------------------------------------------------------------------------------
 # 函数:Write-HostTable
 # 用途:按统一配色输出主机表格行(菜单与 -t 速查共用):
-#       编号(Yellow) + 别名(White) + 目标(Gray) + 端口(DarkYellow);
-#       -Subdued 时整体弱化为 DarkCyan/DarkGray(手写条目区)。
+#       编号(Yellow) + 别名(White) + 目标(Gray) + 端口(DarkYellow)。
+#       所有条目同一样式(单一列表),不区分是否由脚本管理。
 # 依赖:$script:aliasWidth 需由调用方预先计算。
 # ------------------------------------------------------------------------------
 function Write-HostTable {
-    param($Rows, [int]$StartIndex, [switch]$Subdued)
-    $numColor = "Yellow"; $aliasColor = "White"; $targetColor = "Gray"; $portColor = "DarkYellow"
-    if ($Subdued) { $numColor = "DarkCyan"; $aliasColor = "DarkCyan"; $targetColor = "DarkGray"; $portColor = "DarkCyan" }
+    param($Rows, [int]$StartIndex)
     for ($i = 0; $i -lt $Rows.Count; $i++) {
         $e = $Rows[$i]
-        Write-Host ("  {0,3}  " -f ($StartIndex + $i)) -ForegroundColor $numColor -NoNewline
-        Write-Host $e.Alias.PadRight($script:aliasWidth) -ForegroundColor $aliasColor -NoNewline
-        Write-Host (Format-Entry $e) -ForegroundColor $targetColor -NoNewline
+        Write-Host ("  {0,3}  " -f ($StartIndex + $i)) -ForegroundColor Yellow -NoNewline
+        Write-Host $e.Alias.PadRight($script:aliasWidth) -ForegroundColor White -NoNewline
+        Write-Host (Format-Entry $e) -ForegroundColor Gray -NoNewline
         if ($e.Port) {
-            Write-Host "  -p $($e.Port)" -ForegroundColor $portColor
+            Write-Host "  -p $($e.Port)" -ForegroundColor DarkYellow
         } else {
             Write-Host ""
         }
@@ -752,13 +750,12 @@ if ($Help) {
 # ==============================
 if ($Tips) {
     $all = Get-SshConfigHosts
-    $tipMarked = @($all | Where-Object { $_.Marked })
-    $tipManual = @($all | Where-Object { -not $_.Marked })
+    # 单一列表:脚本管理的记录在前、手写条目在后,连续编号(与菜单一致)
+    $tipRows = @(@($all | Where-Object { $_.Marked }) + @($all | Where-Object { -not $_.Marked }))
 
     # 示例命令里代入第一个别名(没有记录时用占位符)
     $first = $null
-    if ($tipMarked.Count -gt 0) { $first = $tipMarked[0].Alias }
-    elseif ($tipManual.Count -gt 0) { $first = $tipManual[0].Alias }
+    if ($tipRows.Count -gt 0) { $first = $tipRows[0].Alias }
     if (-not $first) { $first = "<别名>" }
 
     # 别名列宽(与菜单同规则:最长别名 + 2)
@@ -785,12 +782,11 @@ if ($Tips) {
     Write-Host ""
 
     Write-Host "  当前已保存的主机:" -ForegroundColor Cyan
-    if (($tipMarked.Count + $tipManual.Count) -eq 0) {
+    if ($tipRows.Count -eq 0) {
         Write-Host "    (还没有记录 - 先运行 .\myssh.ps1 用 'n' 添加或 'i' 导入)" -ForegroundColor DarkGray
     } else {
         Write-Host ("    #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
-        Write-HostTable -Rows $tipMarked -StartIndex 1
-        Write-HostTable -Rows $tipManual -StartIndex ($tipMarked.Count + 1) -Subdued
+        Write-HostTable -Rows $tipRows -StartIndex 1
     }
     Write-Host ""
     exit 0
@@ -865,10 +861,10 @@ function Write-SectionHeader {
 # 用途:重新解析 config 并渲染彩色菜单(Windows Terminal 16 色):
 #         顶部标题框 Cyan;分节标题 DarkCyan 带横线;表头 DarkGray;
 #         记录行 = 编号 Yellow + 别名 White + 目标 Gray + 端口 DarkYellow;
-#         手写行整体 DarkCyan/DarkGray 弱化;底部按键帮助 = 键名 Yellow + 说明 DarkGray。
-#       分两个分区、编号连续;别名列宽按最长别名动态对齐。
-#         上区 - myssh 管理的记录(标记块,可 'd' 删除、'r' 重命名)
-#         下区 - 手写的 config 条目(只能连接,不能通过脚本改动)
+#         底部按键帮助 = 键名 Yellow + 说明 DarkGray。
+#       主机列表为单一列表、统一编号:config 里的全部条目(脚本管理的
+#       标记块 + 手写条目)一视同仁,不区分来源;别名列宽按最长别名动态对齐。
+#       'd' 删除 / 'r' 重命名仍只作用于标记块(手写条目请用 'e' 编辑)。
 # ------------------------------------------------------------------------------
 function Show-Menu {
     $script:configHosts = Get-SshConfigHosts
@@ -890,25 +886,19 @@ function Show-Menu {
     Write-Host "  ╚══════════════════════════════════════╝" -ForegroundColor Cyan
     Write-Host ""
 
-    Write-SectionHeader "SSH records (myssh-managed)"
-    if ($script:marked.Count -eq 0) {
+    # 单一列表:脚本管理的记录在前、手写条目在后,统一编号、统一配色,
+    # 不区分由谁管理(与 -t 打印的列表一致)
+    $script:rows = @($script:marked + $script:manual)
+    Write-SectionHeader "SSH records"
+    if ($script:rows.Count -eq 0) {
         Write-Host "    (no records yet - 'n' to add, 'i' to import known_hosts)" -ForegroundColor DarkGray
     } else {
         Write-Host ("    #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
-        Write-HostTable -Rows $script:marked -StartIndex 1
+        Write-HostTable -Rows $script:rows -StartIndex 1
     }
 
     Write-Host ""
-    Write-SectionHeader "~/.ssh/config entries (hand-written)"
-    if ($script:manual.Count -eq 0) {
-        Write-Host "    (none)" -ForegroundColor DarkGray
-    } else {
-        Write-Host ("    #  {0}TARGET" -f "ALIAS".PadRight($script:aliasWidth)) -ForegroundColor DarkGray
-        Write-HostTable -Rows $script:manual -StartIndex ($script:marked.Count + 1) -Subdued
-    }
-
-    Write-Host ""
-    $total = $script:marked.Count + $script:manual.Count
+    $total = $script:rows.Count
     $keys = @()
     if ($total -gt 0) { $keys += @("[1-$total]", "connect") }
     $keys += @("[n]", "add"), @("[r]", "rename"), @("[d]", "delete"), @("[c]", "PATH"), @("[e]", "edit"), @("[i]", "import"), @("[k]", "pushkey"), @("[q]", "quit")
@@ -1074,7 +1064,7 @@ if (Test-Path $legacyHostsFile) {
 
 # ------------------------------------------------------------------------------
 # 主循环:显示菜单 -> 读取选择 -> 分发
-#   数字 - 连接(上区/下区统一按编号;连接用别名,ssh 自己读 config)
+#   数字 - 连接(单一列表统一编号;连接用别名,ssh 自己读 config)
 #   n    - 手动添加一条记录(可指定别名)并立即连接
 #   r    - 重命名 myssh 记录的别名(同步改写 Host 行与标记行)
 #   d    - 删除 myssh 记录(只删标记块,手写条目请用 'e' 编辑)
@@ -1120,12 +1110,12 @@ do {
 
         'r' {
             if ($script:marked.Count -eq 0) {
-                Write-Host "No myssh records to rename."
+                Write-Host "No myssh-managed records to rename (hand-written entries: use 'e')."
                 Read-Host "Press Enter to continue..."
                 continue
             }
 
-            $rnNumStr = Read-Host "Enter the number to rename (myssh records only)"
+            $rnNumStr = Read-Host "Enter the number to rename (myssh-managed records only)"
             if (-not ($rnNumStr -match "^\d+$")) {
                 Write-Host "Error: Please enter a valid number." -ForegroundColor Red
                 Read-Host "Press Enter to continue..."
@@ -1133,8 +1123,15 @@ do {
             }
 
             $rnNum = [int]$rnNumStr
-            if ($rnNum -le 0 -or $rnNum -gt $script:marked.Count) {
-                Write-Host "Error: Number out of range (1-$($script:marked.Count))." -ForegroundColor Red
+            $rnTotal = $script:marked.Count + $script:manual.Count
+            if ($rnNum -lt 1 -or $rnNum -gt $rnTotal) {
+                Write-Host "Error: Number out of range (1-$rnTotal)." -ForegroundColor Red
+                Read-Host "Press Enter to continue..."
+                continue
+            }
+            if ($rnNum -gt $script:marked.Count) {
+                Write-Host "[!] #$rnNum is a hand-written config entry; myssh never modifies those." -ForegroundColor Yellow
+                Write-Host "    Rename it with 'e' (edit the file) instead." -ForegroundColor Yellow
                 Read-Host "Press Enter to continue..."
                 continue
             }
@@ -1174,12 +1171,12 @@ do {
 
         'd' {
             if ($script:marked.Count -eq 0) {
-                Write-Host "No myssh records to delete."
+                Write-Host "No myssh-managed records to delete (hand-written entries: use 'e')."
                 Read-Host "Press Enter to continue..."
                 continue
             }
 
-            $delNumStr = Read-Host "Enter the number to delete (myssh records only)"
+            $delNumStr = Read-Host "Enter the number to delete (myssh-managed records only)"
             if (-not ($delNumStr -match "^\d+$")) {
                 Write-Host "Error: Please enter a valid number." -ForegroundColor Red
                 Read-Host "Press Enter to continue..."
@@ -1187,9 +1184,15 @@ do {
             }
 
             $delNum = [int]$delNumStr
-            if ($delNum -le 0 -or $delNum -gt $script:marked.Count) {
-                Write-Host "Error: Number out of range (1-$($script:marked.Count))." -ForegroundColor Red
-                Write-Host "Hand-written config entries are managed by editing the file ('e')." -ForegroundColor Yellow
+            $delTotal = $script:marked.Count + $script:manual.Count
+            if ($delNum -lt 1 -or $delNum -gt $delTotal) {
+                Write-Host "Error: Number out of range (1-$delTotal)." -ForegroundColor Red
+                Read-Host "Press Enter to continue..."
+                continue
+            }
+            if ($delNum -gt $script:marked.Count) {
+                Write-Host "[!] #$delNum is a hand-written config entry; myssh never touches those." -ForegroundColor Yellow
+                Write-Host "    Remove it with 'e' (edit the file) instead." -ForegroundColor Yellow
                 Read-Host "Press Enter to continue..."
                 continue
             }
