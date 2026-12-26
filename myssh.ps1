@@ -14,10 +14,10 @@
 #
 # ============================== 用法 ==============================
 #   .\myssh.ps1                          交互式菜单
-#   .\myssh.ps1 user@host                直接连接并自动保存
+#   .\myssh.ps1 user@host                直接连接;连上后自动存入主机列表(已在列表中的忽略)
 #   .\myssh.ps1 user@host -p 2222        指定端口连接并自动保存(端口一定保留)
 #   .\myssh.ps1 -p 2222 user@host        同上,参数顺序随意
-#   .\myssh.ps1 user@host -a aliyun      指定别名保存(别名只用于记录,不传给 ssh)
+#   .\myssh.ps1 user@host -a aliyun      新主机以该别名保存(别名只用于记录,不传给 ssh)
 #   .\myssh.ps1 -t                       打印 SCP 文件传输速查 + 当前主机列表
 #   .\myssh.ps1 -h                       打印帮助(用法/菜单按键/存储说明)
 #   .\myssh.ps1 -c                       把脚本目录加入用户 PATH(免输完整路径)
@@ -85,6 +85,10 @@ function Get-SshPath {
 # 用途:统一的 ssh 调用入口。先确认 ssh.exe 存在(不存在则打印安装方法),
 #       再把参数数组按"逐个独立参数"的方式传给 ssh.exe。
 # 参数:Tokens - 要传给 ssh 的参数数组(如 @('user@host','-p','2222'))
+# 退出码:记录在 $script:sshExitCode,供调用方判断连接结果——
+#         0~254 = 会话正常结束(值是远端 shell 的退出状态);
+#         255   = ssh 自身报错(没连上 / 认证失败 / 会话被异常掐断);
+#         -1    = 本机没有 ssh.exe(没有发起连接)。
 # ------------------------------------------------------------------------------
 function Invoke-Ssh {
     param([string[]]$Tokens)
@@ -93,9 +97,11 @@ function Invoke-Ssh {
         Write-Host "Error: OpenSSH client not found." -ForegroundColor Red
         Write-Host "Install it: Settings > Apps > Optional Features > OpenSSH Client" -ForegroundColor Yellow
         Write-Host "  (admin PowerShell: Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0)" -ForegroundColor Yellow
+        $script:sshExitCode = -1
         return
     }
     & $exe @Tokens
+    $script:sshExitCode = $LASTEXITCODE
 }
 
 # ------------------------------------------------------------------------------
@@ -714,9 +720,9 @@ if ($Help) {
 
     Write-Host "  用法:" -ForegroundColor Cyan
     Write-Host "    myssh                          交互式菜单" -ForegroundColor Gray
-    Write-Host "    myssh user@host                直接连接并自动保存" -ForegroundColor Gray
+    Write-Host "    myssh user@host                直接连接;连上后自动存入主机列表(已有则忽略)" -ForegroundColor Gray
     Write-Host "    myssh user@host -p 2222        指定端口连接(端口一定保留)" -ForegroundColor Gray
-    Write-Host "    myssh user@host -a aliyun      指定别名保存(别名不传给 ssh)" -ForegroundColor Gray
+    Write-Host "    myssh user@host -a aliyun      新主机以该别名保存(别名不传给 ssh)" -ForegroundColor Gray
     Write-Host "    myssh -t                       SCP 文件传输速查 + 当前主机列表" -ForegroundColor Gray
     Write-Host "    myssh -c                       把脚本目录加入用户 PATH(免完整路径)" -ForegroundColor Gray
     Write-Host "    myssh -g                       引导生成 SSH 密钥对 / 给现有密钥加口令" -ForegroundColor Gray
@@ -735,7 +741,8 @@ if ($Help) {
     Write-Host ""
 
     Write-Host "  提示:主机记录必须是 user@host 或 host,以字母/数字开头;" -ForegroundColor DarkGray
-    Write-Host "        其余 ssh 选项(如 -4、-v)请放在 user@host 之后。" -ForegroundColor DarkGray
+    Write-Host "        连接正常结束后主机自动进入列表;ssh 以 255 结束(没连上)则不记录。" -ForegroundColor DarkGray
+    Write-Host "        其余 ssh 选项(-i、-o、-v 等)写在 -- 之后: myssh user@host -- -i key.pem" -ForegroundColor DarkGray
     Write-Host ""
     exit 0
 }
@@ -790,7 +797,12 @@ if ($Tips) {
 }
 
 # ==============================
-# 模式一:带参数调用 -> 直接连接 + 自动保存
+# 模式一:带参数调用 -> 直接连接,连接成功后自动保存到主机列表
+# 说明:记录在 ssh 退出之后才写入——
+#       连接过(ssh 正常结束)的主机  -> 写入列表,下次可按编号/别名直连;
+#       列表里已有同一 user@host:port -> 忽略,不重复添加;
+#       没连上(地址/用户名打错、密码错误、认证时取消,ssh 以 255 结束)
+#                                    -> 不写入,不把连不上的主机塞进列表。
 # ==============================
 $sshArgs = @()
 if ($Target) { $sshArgs += @($Target -split '\s+' | Where-Object { $_ -ne "" }) }
@@ -811,15 +823,25 @@ if ($sshArgs.Count -gt 0) {
         exit 1
     }
 
-    # -a 指定的别名只用于保存记录,不会传给 ssh
+    # 先连接。每个 token(含 -p <端口>)都作为独立参数传给 ssh.exe
+    Invoke-Ssh -Tokens $sshArgs
+    $sshCode = $script:sshExitCode
+
+    # 255 = 没连上 / 会话被异常掐断;负数 = 未正常结束(本机没有 ssh.exe 时为 -1)
+    if ($sshCode -eq 255 -or $sshCode -lt 0) {
+        if ($sshCode -ne -1) {
+            Write-Host "[-] ssh exited with code $sshCode; host not added." -ForegroundColor Yellow
+        }
+        exit $sshCode
+    }
+
+    # 连接成功过 -> 写入主机列表。-a 指定的别名只用于保存记录,不会传给 ssh;
+    # 已在列表中的主机由 Add-SshRecord 识别并直接返回现有别名,不重复添加
     $r = Add-SshRecord $cmd -PreferredAlias $Alias
     if ($r -and $r.Added) {
         Write-Host "[+] Added new host: $cmd  (alias: $($r.Alias))" -ForegroundColor Green
     }
-
-    # 每个 token(含 -p <端口>)都作为独立参数传给 ssh.exe
-    Invoke-Ssh -Tokens $sshArgs
-    exit
+    exit $sshCode
 }
 
 # ==============================
